@@ -17,6 +17,7 @@ import tempfile
 import time
 import types
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 # 从项目根定位模块（可从任意目录运行）
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -169,6 +170,33 @@ test(
 
 
 print("\n[Unit] build_trend")
+test("空样本无分位数", mod._percentile([], 50) is None)
+test("单样本分位数", mod._percentile([10], 50) == 10.0)
+test("偶数样本中位数插值", mod._percentile([1, 2, 3, 4], 50) == 2.5)
+test("最小分位数", mod._percentile([10, 20], 0) == 10.0)
+test("最大分位数", mod._percentile([10, 20], 100) == 20.0)
+test(
+    "日期使用本地时间",
+    mod._day_key(t1) == time.strftime("%Y-%m-%d", time.localtime(t1)),
+)
+test("缺失时间无日期", mod._day_key(None) is None)
+rows = [
+    {"provider": "Prov-A", "status": "ok"},
+    {"provider": "example", "status": "fail", "is_test": True},
+]
+test(
+    "测试记录按标记而非名称过滤",
+    [p["provider"] for p in mod.build_trend(rows)["providers"]] == ["Prov-A"]
+    and mod.build_trend(rows, include_test=True)["total"] == 2,
+)
+with tempfile.TemporaryDirectory() as legacy:
+    path = os.path.join(legacy, "history.jsonl")
+    Path(path).write_text(json.dumps(rows[0]), encoding="utf-8")
+    with patch.dict(sys.modules, {"fcntl": Mock()}), patch.object(os, "name", "posix"):
+        test(
+            "只读旧归档无需创建锁文件",
+            mod.load_records(path) == rows[:1] and not os.path.exists(path + ".lock"),
+        )
 trend = mod.build_trend(loaded, include_test=True)
 test("trend total=6", trend["total"] == 6, f"total={trend['total']}")
 test(

@@ -1,8 +1,12 @@
 """P1 模型保真鉴别测试：usage 自洽静态校验。"""
 
+import json
 import os
 import sys
 import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
@@ -49,6 +53,19 @@ class UsageConsistencyTest(unittest.TestCase):
             "output_no_content",
             [f["check"] for f in r["findings"]],
         )
+
+    def test_reasoning_only_codex_exempt_when_signal_present(self):
+        """codex 有 reasoning 信号的空正文属正常形态 → 不报注水。"""
+        usage = _usage(inp=10, out=5, total=15)
+        r = mod._check_usage_consistency(usage, "", "codex", has_reasoning_signal=True)
+        checks = [f["check"] for f in r["findings"]]
+        self.assertNotIn("output_no_content", checks)
+
+    def test_empty_answer_without_reasoning_signal_still_flagged(self):
+        """无 reasoning 信号的空正文即使 codex 也报注水（豁免收窄回归）。"""
+        usage = _usage(inp=10, out=5, total=15)
+        r = mod._check_usage_consistency(usage, "", "codex", has_reasoning_signal=False)
+        self.assertIn("output_no_content", [f["check"] for f in r["findings"]])
 
     def test_output_tokens_with_answer(self):
         """output_tokens > 0 且 answer 非空 -> 不报此项。"""
@@ -131,6 +148,94 @@ class BatchOneResponseTest(unittest.TestCase):
             protocol=mod.Protocol.OPENAI_RESPONSES,
             tiers=[mod.ModelTier("default", "model", "model")],
         )
+
+    def test_reasoning_requires_output_not_a_setting_or_literal(self):
+        for payload in (
+            {"reasoning_effort": "high"},
+            {"choices": [{"message": {"reasoning_content": None}}]},
+            {"content": [{"type": "text", "text": "reasoning_content"}]},
+            {"usage": {"output_tokens_details": {"reasoning_tokens": 0}}},
+        ):
+            with self.subTest(payload=payload):
+                self.assertFalse(mod._response_has_thinking_signal(json.dumps(payload)))
+
+    def test_reasoning_detects_structured_output_across_protocols(self):
+        for payload in (
+            {"output": [{"type": "reasoning", "summary": []}]},
+            {"usage": {"output_tokens_details": {"reasoning_tokens": 5}}},
+            {"usage": {"completion_tokens_details": {"reasoning_tokens": 5}}},
+            {"choices": [{"message": {"reasoning_content": "analysis"}}]},
+            {"content": [{"type": "thinking", "thinking": "analysis"}]},
+        ):
+            with self.subTest(payload=payload):
+                self.assertTrue(mod._response_has_thinking_signal(json.dumps(payload)))
+
+    def test_inspect_usage_total_follows_protocol_not_app(self):
+        args = SimpleNamespace(timeout=1, skip_tls_verify=False)
+        raw = {"status": 200, "answer": "5", "usage": _usage(10, 5, 99)}
+        for app, proto, expected in (
+            ("claude", mod.Protocol.OPENAI_CHAT_COMPLETIONS, True),
+            ("claude", mod.Protocol.OPENAI_RESPONSES, True),
+            ("codex", mod.Protocol.ANTHROPIC_MESSAGES, False),
+        ):
+            p = replace(self._responses_provider(), app_type=app, protocol=proto)
+            with (
+                self.subTest(proto=proto),
+                patch.object(
+                    mod, "_inspect_text", return_value=({"status": "pass"}, raw)
+                ),
+            ):
+                report = mod._inspect_one_model(
+                    p, "model", args, {"text"}, 16, True, None
+                )
+                self.assertEqual(
+                    report["authenticity"]["usage_consistency"]["suspicious"], expected
+                )
+
+    def test_unknown_app_does_not_send_large_context(self):
+        p = replace(
+            self._responses_provider(), app_type="other", protocol=mod.Protocol.UNKNOWN
+        )
+        with patch.object(
+            mod,
+            "_http_request",
+            return_value=SimpleNamespace(error_category=None, status=200),
+        ) as request:
+            result = mod.probe_context_smoke(p, "m", 32, 1, False, user_agent="test")
+        request.assert_not_called()
+        self.assertEqual(result["status"], "unsupported")
+
+    def test_json_fallback_restores_read_timeout_before_body(self):
+        p = self._responses_provider()
+        response = MagicMock(status=200, headers={"Content-Type": "application/json"})
+        response.__enter__.return_value = response
+        timeouts = [2]
+        response.fp.raw._sock.settimeout.side_effect = timeouts.append
+        response.read.side_effect = lambda size: (
+            b'{"output_text":"5"}' if timeouts[-1] == 30 else b""
+        )
+        with patch.object(mod, "open_url_no_redirect", return_value=response):
+            result = mod.probe_stream(
+                p, p.tiers[0], 30, False, ttft_timeout=2, user_agent="test"
+            )
+        self.assertEqual(result["status"], "pass")
+
+    def test_context_uses_chat_payload_for_inferred_openrouter(self):
+        p = replace(
+            self._responses_provider(),
+            app_type="claude",
+            protocol=mod.Protocol.UNKNOWN,
+            is_openrouter=True,
+        )
+        with patch.object(
+            mod,
+            "_http_request",
+            return_value=SimpleNamespace(status=200, error_category=None),
+        ) as request:
+            mod.probe_context_smoke(p, "model", 32, 1, False, user_agent="test")
+        payload = json.loads(request.call_args.args[3])
+        self.assertNotIn("thinking", payload)
+        self.assertTrue(payload["messages"][0]["content"].startswith("a " * 16))
 
     def test_extract_responses_output_text(self):
         provider = self._responses_provider()
@@ -246,7 +351,7 @@ class BatchOneResponseTest(unittest.TestCase):
         ]
 
         result = mod._drain_sse_stream(
-            stream, provider, "openai_responses", None, mod.time.time()
+            stream, provider, "openai_responses", None, mod.time.perf_counter()
         )
 
         self.assertEqual(result["text"], "5")

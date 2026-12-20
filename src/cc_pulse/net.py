@@ -7,13 +7,16 @@ import http.client
 import json
 import re
 import ssl
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 
-from cc_pulse.output import _sanitize_for_terminal
+from cc_pulse.output import _sanitize_for_terminal, _sanitize_url_for_display
 
 
 class ErrorCategory(str, Enum):
@@ -48,6 +51,9 @@ def _category_from_status(http_status: int):
         return ErrorCategory.PROTOCOL_INCOMPATIBLE
     if http_status >= 500:
         return ErrorCategory.SERVER
+    if 300 <= http_status < 400:
+        # base_url 少 /v1 等配错常被 301 到正确路径；不跟随（防 key 外泄）但要能归因
+        return ErrorCategory.PROTOCOL_INCOMPATIBLE
     return None
 
 
@@ -204,10 +210,19 @@ def _sanitize_display(text: str, api_key: str | None) -> str:
 
 # 限流恢复时间提取：中转站常在 429 响应体里带"重置/恢复/retry-after/XX:XX:XX"等提示
 _RATE_RESET_PATTERNS = [
-    re.compile(r"(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})"),  # 2026-08-07 23:10:15
-    re.compile(r"(\d{2}:\d{2}:\d{2})"),  # 23:10:15
     re.compile(r"retry[\s-]*after[:\s]+(\d+)", re.IGNORECASE),  # retry-after: 60
+    re.compile(
+        r"(?:重置|恢复|reset)[^0-9]*?"
+        r"(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})",
+        re.IGNORECASE,
+    ),
     re.compile(r"(?:重置|恢复|reset)[^0-9]*?(\d{2}:\d{2}:\d{2})", re.IGNORECASE),
+    # 重置词在时间之后："限额将在 2026-08-07 23:10:15 重置" / "将在 23:10:15 恢复"
+    re.compile(
+        r"(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})[^0-9]*?(?:重置|恢复|reset)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(\d{2}:\d{2}:\d{2})[^0-9]*?(?:重置|恢复|reset)", re.IGNORECASE),
 ]
 
 
@@ -229,8 +244,24 @@ def _parse_retry_after(body: str) -> str | None:
     return None
 
 
+_ssl_contexts: ContextVar[dict[bool, ssl.SSLContext] | None] = ContextVar(
+    "_ssl_contexts", default=None
+)
+_ssl_context_lock = threading.Lock()
+
+
 def create_ssl_context(skip_tls_verify: bool) -> ssl.SSLContext:
     """默认验证 TLS 证书；仅在显式请求时跳过验证。"""
+    contexts = _ssl_contexts.get()
+    if contexts is None:
+        return _new_ssl_context(skip_tls_verify)
+    with _ssl_context_lock:
+        if skip_tls_verify not in contexts:
+            contexts[skip_tls_verify] = _new_ssl_context(skip_tls_verify)
+        return contexts[skip_tls_verify]
+
+
+def _new_ssl_context(skip_tls_verify: bool) -> ssl.SSLContext:
     if skip_tls_verify:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
@@ -285,15 +316,22 @@ def _read_httperror_body(e: urllib.error.HTTPError) -> tuple[str, bytes]:
     供 _http_request 与 probe_stream 复用，避免重复 try/except e.read()。
     连接中途断开（IncompleteRead / PartialRead）时取已读部分，不抛异常。
     """
+    if 300 <= getattr(e, "code", 0) < 400:
+        location = e.headers.get("Location", "") if e.headers else ""
+        path = urllib.parse.urlsplit(_sanitize_url_for_display(location)).path
+        hint = f"HTTP {e.code} 重定向（未跟随），请检查 base_url 路径"
+        if path:
+            hint += f"，目标路径：{path}"
+        return hint, b""
     try:
-        raw = e.read()
+        raw = e.read(2 << 20)
     except (OSError, ValueError):
         raw = b""
     except Exception as exc:
         # http.client.IncompleteRead 等不在 OSError 分支里，但能从 .partial 取已读数据
         partial = getattr(exc, "partial", None)
         if isinstance(partial, bytes) and partial:
-            raw = partial
+            raw = partial[: 2 << 20]
         else:
             raw = b""
     return raw.decode("utf-8", errors="replace"), raw
@@ -358,7 +396,8 @@ def _http_request(
                 )
         except urllib.error.HTTPError as e:
             # HTTPError 有 status code，不算连接层错误；不重试
-            body_resp, _raw = _read_httperror_body(e)
+            with e:
+                body_resp, _raw = _read_httperror_body(e)
             err_headers = (
                 {str(k).lower(): str(v) for k, v in e.headers.items()}
                 if e.headers

@@ -16,6 +16,64 @@ from cc_pulse import probe as mod
 # ── 3.1 换芯字段检测 ──────────────────────────────────────────────
 
 
+class CrosspackResponsesTest(unittest.TestCase):
+    """Responses 原生 usage 就是 input/output_tokens，不得误判换芯（回归：全量误报）。"""
+
+    def _body(self, usage):
+        return json.dumps(
+            {
+                "model": "gpt-5.1",
+                "status": "completed",
+                "output": [{"content": [{"text": "5"}]}],
+                "usage": usage,
+            }
+        )
+
+    def test_genuine_responses_usage_is_clean(self):
+        usage = {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15}
+        r = mod._detect_crosspack_fields(
+            self._body(usage), "codex", mod.Protocol.OPENAI_RESPONSES
+        )
+        self.assertFalse(r["suspicious"])
+        self.assertEqual(r["findings"], [])
+
+    def test_genuine_responses_usage_is_clean_with_protocol_none(self):
+        """protocol=None + app_type=codex 同样按 Responses 判定。"""
+        usage = {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15}
+        r = mod._detect_crosspack_fields(self._body(usage), "codex", None)
+        self.assertFalse(r["suspicious"])
+
+    def test_cache_fields_in_responses_usage_still_suspicious(self):
+        """Responses 里冒出 Anthropic cache_* 字段 → 仍是换芯证据。"""
+        usage = {
+            "input_tokens": 12,
+            "output_tokens": 3,
+            "cache_creation_input_tokens": 9,
+        }
+        r = mod._detect_crosspack_fields(
+            self._body(usage), "codex", mod.Protocol.OPENAI_RESPONSES
+        )
+        self.assertTrue(r["suspicious"])
+        self.assertIn(
+            "usage.cache_creation_input_tokens",
+            [f["field"] for f in r["findings"]],
+        )
+
+    def test_chat_completions_input_tokens_still_suspicious(self):
+        """chat/completions 原生是 prompt_tokens，input_tokens 仍是换芯证据。"""
+        body = json.dumps(
+            {
+                "model": "gpt-5",
+                "choices": [{"message": {"content": "5"}}],
+                "usage": {"prompt_tokens": 10, "input_tokens": 12},
+            }
+        )
+        r = mod._detect_crosspack_fields(
+            body, "openclaw", mod.Protocol.OPENAI_CHAT_COMPLETIONS
+        )
+        self.assertTrue(r["suspicious"])
+
+
 class CrosspackOpenAITest(unittest.TestCase):
     def test_anthropic_field_in_openai_usage_is_suspicious(self):
         """OpenAI 响应 usage 冒出 Anthropic 专属字段 → 可疑。"""

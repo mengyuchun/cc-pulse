@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import platform
 import random
@@ -52,20 +53,23 @@ def _detect_claude_cli_version() -> str:
     muyuan.do 等中转站会校验 claude-cli 版本，写死旧版本会被拒（403）。
     失败时回退 _DEFAULT_CLAUDE_CLI_VERSION。
     """
-    try:
-        r = subprocess.run(
-            ["claude", "--version"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
+    # Windows 上 claude 常是 claude.cmd，无 shell 的 CreateProcess 找不到 → 补 .cmd 候选
+    candidates = ["claude.cmd", "claude"] if sys.platform == "win32" else ["claude"]
+    for exe in candidates:
+        try:
+            r = subprocess.run(
+                [exe, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
         if r.returncode == 0:
             m = re.search(r"(\d+\.\d+\.\d+)", r.stdout)
             if m:
                 return m.group(1)
-    except (OSError, subprocess.SubprocessError):
-        pass
     return _DEFAULT_CLAUDE_CLI_VERSION
 
 
@@ -285,6 +289,7 @@ class ProbeStreamResult(TypedDict, total=False):
     http_status: int
     elapsed_seconds: float
     ttft_seconds: float | None
+    first_text_seconds: float | None
     event_count: int
     content_type: str
     response_model: str
@@ -415,8 +420,6 @@ def _resolve_protocol(p: Provider) -> Protocol:
 def _build_proto_url(p: Provider, proto: Protocol) -> str:
     """按协议类型构造请求 URL。"""
     base = p.base_url.rstrip("/")
-    if proto == Protocol.ANTHROPIC_MESSAGES:
-        return base + "/v1/messages"
     if proto == Protocol.OPENAI_CHAT_COMPLETIONS:
         # openclaw 用 /chat/completions（无 /v1/ 前缀）
         if p.app_type == "openclaw" or p.is_openrouter:
@@ -433,11 +436,9 @@ def _build_proto_url(p: Provider, proto: Protocol) -> str:
     if proto == Protocol.OPENAI_RESPONSES:
         return base if base.endswith("/responses") else base + "/responses"
     # UNKNOWN → Anthropic 兼容
-    return base + "/v1/messages"
+    return base if base.endswith("/v1/messages") else base + "/v1/messages"
 
 
-# TODO: probe_context_smoke / _probe_tools / _probe_vision 三处也有内联 payload 构造，
-# 未来应统一到 _build_proto_payload（需先统一 headers/auth 参数接口）。
 def _build_proto_payload(
     proto: Protocol,
     model_id: str,
@@ -449,63 +450,50 @@ def _build_proto_payload(
     temperature: float | None = None,
 ) -> dict:
     """按协议类型构造 payload dict（不含 headers/body/encode）。"""
-    if proto == Protocol.ANTHROPIC_MESSAGES:
-        payload = {
-            "model": model_id,
-            "max_tokens": max_tokens,
-            "messages": [{"role": "user", "content": question}],
-        }
-        if stream:
-            payload["stream"] = True
-        if suppress:
-            payload["thinking"] = {"type": "disabled"}
-        if temperature is not None:
-            payload["temperature"] = temperature
-        return payload
-
-    if proto == Protocol.OPENAI_CHAT_COMPLETIONS:
-        # model 用干净名：[1M] 是 Claude Code 本地能力标记，cc-switch 转发层
-        # （forwarder.rs strip_one_m_suffix_for_upstream）会剥离后才发给上游；
-        # 探测流量保持一致，否则 new-api 系渠道表匹配不上 → 503 假阴性
-        payload = {
-            "model": model_id,
-            "max_tokens": max_tokens,
-            "messages": [{"role": "user", "content": question}],
-        }
-        if stream:
-            payload["stream"] = True
-        if suppress:
-            payload["reasoning_effort"] = "none"
-        if temperature is not None:
-            payload["temperature"] = temperature
-        return payload
-
     if proto == Protocol.OPENAI_RESPONSES:
         payload = {
             "model": model_id,
             "max_output_tokens": max_tokens,
             "input": question,
         }
-        if stream:
-            payload["stream"] = True
         if suppress:
             payload["reasoning"] = {"effort": "minimal"}
-        # Responses 协议不支持 temperature，跳过
-        return payload
-
-    # Protocol.UNKNOWN → 最小 Anthropic 兼容
-    payload = {
-        "model": model_id,
-        "max_tokens": max_tokens,
-        "messages": [{"role": "user", "content": question}],
-    }
+    else:
+        payload = {
+            "model": model_id,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": question}],
+        }
+        if suppress:
+            if proto == Protocol.OPENAI_CHAT_COMPLETIONS:
+                payload["reasoning_effort"] = "none"
+            else:
+                payload["thinking"] = {"type": "disabled"}
+        if temperature is not None:
+            payload["temperature"] = temperature
     if stream:
         payload["stream"] = True
-    if suppress:
-        payload["thinking"] = {"type": "disabled"}
-    if temperature is not None:
-        payload["temperature"] = temperature
     return payload
+
+
+def _probe_headers(
+    p: Provider,
+    proto: Protocol,
+    user_agent: str | None,
+    stainless_version: str | None = None,
+) -> dict:
+    ua = user_agent or p.custom_user_agent
+    headers = (
+        {"User-Agent": _user_agent(ua)}
+        if proto == Protocol.OPENAI_RESPONSES
+        else _claude_code_headers(ua, stainless_version)
+    )
+    return {
+        **headers,
+        **build_auth_headers(p),
+        "Content-Type": "application/json",
+        **_opencode_session_headers(p),
+    }
 
 
 def build_probe_request(
@@ -528,10 +516,6 @@ def build_probe_request(
     question 为实际探测问题（来自问题池随机抽取）；max_tokens 允许调高预算。
     temperature 非 None 时按协议加 temperature 字段（缓存回放探测用）；None 不发。
     """
-    # UA 优先级：CLI --user-agent > 供应商 meta.customUserAgent > 本机 claude-cli 版本
-    user_agent = user_agent or p.custom_user_agent
-
-    auth_h = build_auth_headers(p)
     suppress = disable_thinking and _is_thinking_prone_model(tier.model)
     proto = _resolve_protocol(p)
 
@@ -546,21 +530,7 @@ def build_probe_request(
         temperature=temperature,
     )
     body = json.dumps(payload).encode()
-
-    if proto == Protocol.OPENAI_RESPONSES:
-        headers = {
-            "User-Agent": _user_agent(user_agent),
-            **auth_h,
-            "Content-Type": "application/json",
-        }
-    else:
-        headers = {
-            **_claude_code_headers(user_agent, stainless_version),
-            **auth_h,
-            "Content-Type": "application/json",
-        }
-    if _is_opencode_go(p):
-        headers["x-opencode-session"] = _opencode_session(p)
+    headers = _probe_headers(p, proto, user_agent, stainless_version)
     return url, "POST", headers, body
 
 
@@ -573,7 +543,8 @@ def extract_answer(p: Provider, resp_body: str) -> str:
     if not isinstance(j, dict):
         return ""
 
-    if p.protocol == Protocol.OPENAI_RESPONSES:
+    proto = _resolve_protocol(p)
+    if proto == Protocol.OPENAI_RESPONSES:
         output_text = j.get("output_text")
         if isinstance(output_text, str) and output_text.strip():
             return output_text.strip()
@@ -586,7 +557,7 @@ def extract_answer(p: Provider, resp_body: str) -> str:
                         return content["text"].strip()
         return ""
 
-    if p.protocol == Protocol.OPENAI_CHAT_COMPLETIONS:
+    if proto == Protocol.OPENAI_CHAT_COMPLETIONS:
         for ch in j.get("choices", []) or []:
             if not isinstance(ch, dict):
                 continue
@@ -670,7 +641,7 @@ def _response_failure_reason(p: Provider, resp_body: str, answer: str) -> str:
         else:
             message = str(error)
         return f"HTTP 200 响应包含 error: {message or '未知错误'}"
-    if p.protocol == Protocol.OPENAI_RESPONSES:
+    if _resolve_protocol(p) == Protocol.OPENAI_RESPONSES:
         if payload.get("status") == "failed":
             return "Responses 响应 status=failed"
         if not answer:
@@ -680,34 +651,37 @@ def _response_failure_reason(p: Provider, resp_body: str, answer: str) -> str:
 
 def _response_has_thinking_signal(resp_body: str) -> bool:
     """响应体是否出现 thinking/reasoning 相关信号（字段或 content block）。"""
-    if not resp_body:
-        return False
-    low = resp_body.lower()
-    if any(
-        k in low
-        for k in (
-            '"type":"thinking"',
-            '"thinking"',
-            "reasoning_content",
-            '"reasoning"',
-            "reasoning_effort",
-        )
-    ):
-        return True
     try:
-        j = json.loads(resp_body)
+        data = json.loads(resp_body)
     except (json.JSONDecodeError, TypeError):
         return False
-    if not isinstance(j, dict):
+    if not isinstance(data, dict):
         return False
-    for blk in j.get("content", []) or []:
-        if isinstance(blk, dict) and blk.get("type") in ("thinking", "reasoning"):
+    for key in ("content", "output"):
+        blocks = data.get(key)
+        if isinstance(blocks, list) and any(
+            isinstance(block, dict)
+            and block.get("type") in ("thinking", "reasoning", "redacted_thinking")
+            for block in blocks
+        ):
             return True
-    msg = j.get("choices") or [{}]
-    if msg and isinstance(msg[0], dict):
-        m = msg[0].get("message") or {}
-        if isinstance(m, dict) and (m.get("reasoning_content") or m.get("reasoning")):
-            return True
+    choices = data.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            message = choice.get("message") if isinstance(choice, dict) else None
+            if isinstance(message, dict) and (
+                message.get("reasoning_content") or message.get("reasoning")
+            ):
+                return True
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        for key in ("output_tokens_details", "completion_tokens_details"):
+            details = usage.get(key)
+            count = (
+                details.get("reasoning_tokens") if isinstance(details, dict) else None
+            )
+            if type(count) is int and count > 0:
+                return True
     return False
 
 
@@ -763,8 +737,18 @@ def _detect_crosspack_fields(
     usage = usage if isinstance(usage, dict) else {}
 
     if is_openai:
-        # OpenAI 响应里出现 Anthropic 专属 usage 字段 → 后端疑似 Claude
-        for f in _ANTHROPIC_ONLY_USAGE_FIELDS:
+        # OpenAI 响应里出现 Anthropic 专属 usage 字段 → 后端疑似 Claude。
+        # Responses 原生 usage 就是 input_tokens/output_tokens（与 Anthropic 同键名），
+        # 只有 cache_* 才算换芯证据；chat/completions 原生是 prompt/completion_tokens。
+        is_responses = protocol == Protocol.OPENAI_RESPONSES or (
+            protocol is None and app_type == "codex"
+        )
+        anthropic_only = (
+            ("cache_creation_input_tokens", "cache_read_input_tokens")
+            if is_responses
+            else _ANTHROPIC_ONLY_USAGE_FIELDS
+        )
+        for f in anthropic_only:
             if f in usage:
                 findings.append(
                     {
@@ -866,7 +850,14 @@ def _has_valid_thinking_signature(sigs: list[dict]) -> bool | None:
     return any(s.get("signature_present") for s in sigs)
 
 
-def _check_usage_consistency(usage: dict, answer: str, app_type: str) -> dict:
+def _check_usage_consistency(
+    usage: dict,
+    answer: str,
+    app_type: str,
+    has_reasoning_signal: bool = False,
+    *,
+    protocol: Protocol | None = None,
+) -> dict:
     """usage 自洽静态校验：检测计费注水（total 伪造、output 虚高无内容）。
 
     纯静态分析已有 usage + answer，零新请求。
@@ -880,9 +871,14 @@ def _check_usage_consistency(usage: dict, answer: str, app_type: str) -> dict:
     out = usage.get("output_tokens")
     findings: list[dict] = []
 
+    is_openai = (
+        app_type in ("codex", "openclaw")
+        if protocol is None
+        else protocol in (Protocol.OPENAI_CHAT_COMPLETIONS, Protocol.OPENAI_RESPONSES)
+    )
     total = usage.get("total_tokens")
     if (
-        app_type in ("codex", "openclaw")
+        is_openai
         and isinstance(total, (int, float))
         and isinstance(inp, (int, float))
         and isinstance(out, (int, float))
@@ -895,7 +891,14 @@ def _check_usage_consistency(usage: dict, answer: str, app_type: str) -> dict:
             }
         )
 
-    if isinstance(out, (int, float)) and out > 0 and not str(answer or "").strip():
+    # output>0 但无正文：响应确有 reasoning 输出（codex reasoning-only 形态）时属正常，
+    # 无 reasoning 信号的空正文仍按扣费注水报出。
+    if (
+        not has_reasoning_signal
+        and isinstance(out, (int, float))
+        and out > 0
+        and not str(answer or "").strip()
+    ):
         findings.append(
             {
                 "check": "output_no_content",
@@ -946,6 +949,16 @@ def _probe_cache_replay(
     max_tokens 限低（16-32）省 token。
     返回 {suspicious, identical, note, first_answer, second_answer}。
     """
+    if _resolve_protocol(p) == Protocol.OPENAI_RESPONSES:
+        # 本工具的 Responses 请求不设置 temperature，
+        # 双发温度不可控，"逐字相同"不能作为缓存/钳温证据 → 明确不适用，不发请求。
+        return {
+            "suspicious": False,
+            "identical": None,
+            "note": "Responses 请求未指定 temperature，缓存回放探测不适用",
+            "first_answer": "",
+            "second_answer": "",
+        }
     open_q = _build_cache_replay_prompt()
     r1 = probe_tier(
         p,
@@ -1103,6 +1116,21 @@ def _authenticity_verdict(auth: dict) -> tuple[str, list[str]]:
     return "clean", evidence
 
 
+def _response_socket(resp):
+    return getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+
+
+def _safe_set_socket_timeout(stream_socket, val: float | None) -> None:
+    if stream_socket is None:
+        return
+    try:
+        if hasattr(stream_socket, "fileno") and stream_socket.fileno() == -1:
+            return
+        stream_socket.settimeout(val)
+    except OSError:
+        pass
+
+
 def _drain_non_sse_stream(resp, p: Provider) -> dict:
     """消费非 SSE 响应（供应商对 stream=true 仍返回普通 JSON）。
 
@@ -1162,10 +1190,17 @@ def _drain_non_sse_stream(resp, p: Provider) -> dict:
 
 
 def _drain_sse_stream(
-    resp, p: Provider, proto_name: str, ttft_deadline: float | None, start: float
+    resp,
+    p: Provider,
+    proto_name: str,
+    ttft_deadline: float | None,
+    start: float,
+    *,
+    read_timeout: float | None = None,
 ) -> dict:
     """读取 SSE 流并聚合结果。"""
     first_event_at = None
+    first_text_at = None
     event_count = 0
     response_model = None
     response_text_buf: list[str] = []
@@ -1175,25 +1210,13 @@ def _drain_sse_stream(
     stream_truncated = False
     event_too_large = False
     raw_buf = bytearray()
-    stream_socket = getattr(
-        getattr(getattr(resp, "fp", None), "raw", None), "_sock", None
-    )
+    stream_socket = _response_socket(resp)
     original_socket_timeout = (
         stream_socket.gettimeout() if stream_socket is not None else None
     )
 
-    def _safe_set_socket_timeout(val: float | None) -> None:
-        if stream_socket is None:
-            return
-        try:
-            if hasattr(stream_socket, "fileno") and stream_socket.fileno() == -1:
-                return
-            stream_socket.settimeout(val)
-        except OSError:
-            pass
-
     if stream_socket is not None and ttft_deadline is not None:
-        _safe_set_socket_timeout(ttft_deadline)
+        _safe_set_socket_timeout(stream_socket, ttft_deadline)
 
     done_marker_field, done_marker_value = STREAM_DONE_MARKERS.get(
         proto_name, ("event", "message_stop")
@@ -1203,15 +1226,21 @@ def _drain_sse_stream(
 
     def _on_event(ev: StreamEvent):
         nonlocal first_event_at, event_count, response_model, got_done, failure_reason
+        nonlocal first_text_at
         if first_event_at is None and ev.get("kind") in (
             "first_chunk",
             "message_start",
             "text_delta",
         ):
-            first_event_at = time.time()
+            first_event_at = time.perf_counter()
             # TTFT 已达标：恢复原始 socket 超时，避免首事件后残余短超时误杀慢流
             if stream_socket is not None and ttft_deadline is not None:
-                _safe_set_socket_timeout(original_socket_timeout)
+                _safe_set_socket_timeout(
+                    stream_socket,
+                    read_timeout
+                    if read_timeout is not None
+                    else original_socket_timeout,
+                )
         if ev.get("kind") == "first_chunk":
             event_count += 1
             return
@@ -1242,6 +1271,8 @@ def _drain_sse_stream(
                 if total_tokens is not None:
                     usage_values["total_tokens"] = total_tokens
         if ev.get("kind") == "text_delta" and ev.get("text_delta"):
+            if first_text_at is None:
+                first_text_at = time.perf_counter()
             response_text_buf.append(ev["text_delta"])
         if ev.get("kind") == "done":
             got_done = True
@@ -1274,18 +1305,19 @@ def _drain_sse_stream(
 
     sse_buffer = b""
     eof_reached = False
+    bytes_read = 0
     try:
-        stream_iter = iter(resp)
+        stream_iter = (
+            iter(lambda: resp.readline(65537), b"")
+            if isinstance(resp, http.client.HTTPResponse)
+            else iter(resp)
+        )
         while not sse_done:
-            if (
-                first_event_at is None
-                and ttft_deadline is not None
-                and stream_socket is not None
-            ):
-                remaining = ttft_deadline - (time.time() - start)
+            if first_event_at is None and ttft_deadline is not None:
+                remaining = ttft_deadline - (time.perf_counter() - start)
                 if remaining <= 0:
                     raise TimeoutError("ttft_timeout")
-                _safe_set_socket_timeout(remaining)
+                _safe_set_socket_timeout(stream_socket, remaining)
             try:
                 line = next(stream_iter)
             except StopIteration:
@@ -1294,19 +1326,20 @@ def _drain_sse_stream(
             if (
                 first_event_at is None
                 and ttft_deadline is not None
-                and time.time() - start > ttft_deadline
+                and time.perf_counter() - start > ttft_deadline
             ):
                 raise TimeoutError("ttft_timeout")
             if isinstance(line, bytes):
-                sse_buffer += line
+                chunk = line
             else:
-                sse_buffer += line.encode("utf-8", errors="replace")
-            if len(sse_buffer) > 65536:
-                # 事件过大（>64KB 未找到 SSE 分隔符）：丢弃当前待处理事件，
-                # 避免截断后误解析残缺 JSON。标记 stream_truncated 让调用方感知。
+                chunk = line.encode("utf-8", errors="replace")
+            bytes_read += len(chunk)
+            if bytes_read > (2 << 20) or len(sse_buffer) + len(chunk) > 65536:
                 stream_truncated = True
-                event_too_large = True
+                event_too_large = len(sse_buffer) + len(chunk) > 65536
                 sse_buffer = b""
+                break
+            sse_buffer += chunk
 
             while True:
                 event_bytes, sse_buffer = _take_event(sse_buffer)
@@ -1325,7 +1358,7 @@ def _drain_sse_stream(
             raise TimeoutError("ttft_timeout") from e
         raise
     finally:
-        _safe_set_socket_timeout(original_socket_timeout)
+        _safe_set_socket_timeout(stream_socket, original_socket_timeout)
 
     # 末尾残留（先排空最后未以双换行结束的缓冲，再判定是否真正截断）
     if not sse_done and sse_buffer.strip():
@@ -1359,6 +1392,7 @@ def _drain_sse_stream(
     }
     return {
         "first_event_at": first_event_at,
+        "first_text_at": first_text_at,
         "event_count": event_count,
         "response_model": response_model,
         "text": "".join(response_text_buf),
@@ -1413,11 +1447,12 @@ def probe_stream(
 
     ctx = create_ssl_context(skip_tls_verify)
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    start = time.time()
+    start = time.perf_counter()
     http_status = 0
     content_type = ""
     is_sse = False
     first_event_at = None
+    first_text_at = None
     event_count = 0
     response_model = None
     text = ""
@@ -1427,8 +1462,9 @@ def probe_stream(
     error_msg = ""
     error_category = ErrorCategory.NONE.value
 
+    open_timeout = min(timeout, ttft_timeout) if ttft_timeout is not None else timeout
     try:
-        with open_url_no_redirect(req, timeout=timeout, context=ctx) as resp:
+        with open_url_no_redirect(req, timeout=open_timeout, context=ctx) as resp:
             http_status = resp.status
             content_type = resp.headers.get("Content-Type", "")
             resp_headers = (
@@ -1439,6 +1475,8 @@ def probe_stream(
             is_sse = "text/event-stream" in content_type.lower()
 
             if not is_sse:
+                if open_timeout != timeout:
+                    _safe_set_socket_timeout(_response_socket(resp), timeout)
                 drain = _drain_non_sse_stream(resp, p)
                 text = drain["text"]
                 response_model = drain["response_model"]
@@ -1456,8 +1494,11 @@ def probe_stream(
             else:
                 proto_name = detect_protocol(p)["detected"]
                 ttft_deadline = ttft_timeout if ttft_timeout is not None else None
-                drain = _drain_sse_stream(resp, p, proto_name, ttft_deadline, start)
+                drain = _drain_sse_stream(
+                    resp, p, proto_name, ttft_deadline, start, read_timeout=timeout
+                )
                 first_event_at = drain["first_event_at"]
+                first_text_at = drain["first_text_at"]
                 event_count = drain["event_count"]
                 response_model = drain["response_model"]
                 text = drain["text"]
@@ -1472,7 +1513,8 @@ def probe_stream(
 
     except urllib.error.HTTPError as e:
         http_status = e.code
-        err_body, err_raw = _read_httperror_body(e)
+        with e:
+            err_body, err_raw = _read_httperror_body(e)
         raw_preview = err_raw[:200]
         category, display = classify_error(err_body, e.code)
         error_category = category.value
@@ -1480,13 +1522,19 @@ def probe_stream(
     except urllib.error.URLError as e:
         error_msg = f"连接失败: {e.reason}"
         error_category = _error_category_for_urlerror(e)
+        if isinstance(e.reason, TimeoutError) and ttft_timeout == open_timeout:
+            error_msg = "TTFT 超时"
+            error_category = ErrorCategory.TTFT_TIMEOUT.value
     except TimeoutError as e:
         # TTFT 路径已设置 TTFT_TIMEOUT；其它读超时归为 NETWORK
         if not error_msg:
-            error_msg = "TTFT 超时" if "ttft" in str(e) else f"超时: {e}"
+            first_event_timed_out = "ttft" in str(e) or (
+                http_status == 0 and ttft_timeout == open_timeout
+            )
+            error_msg = "TTFT 超时" if first_event_timed_out else f"超时: {e}"
             error_category = (
                 ErrorCategory.TTFT_TIMEOUT.value
-                if "ttft" in str(e)
+                if first_event_timed_out
                 else ErrorCategory.NETWORK.value
             )
     except Exception as e:
@@ -1501,80 +1549,40 @@ def probe_stream(
         )
         error_msg = f"异常: {type(e).__name__}: {e}"
 
-    elapsed = round(time.time() - start, 3)
+    elapsed = round(time.perf_counter() - start, 3)
     ttft = round(first_event_at - start, 3) if first_event_at else None
 
     # 流式与文本探测共用 _answer_correct；调用方可传入同一题目及预期答案。
     answer_text = text.strip() if text else ""
     correct = _answer_correct(answer_text, expected)
 
-    # 状态判定
-    if is_sse and error_category == ErrorCategory.UNKNOWN.value:
-        # SSE 读取异常通常表现为连接提前关闭，统一归为流不完整。
-        error_category = ErrorCategory.STREAM_INCOMPLETE.value
     if error_msg:
-        if error_category in (ErrorCategory.NONE.value, "", None):
-            error_category = (
-                ErrorCategory.STREAM_INCOMPLETE.value
-                if first_event_at is None
-                else ErrorCategory.NETWORK.value
-            )
-        elif is_sse and error_category == ErrorCategory.UNKNOWN.value:
-            # SSE 流遭遇未预期异常（IncompleteRead/RemoteDisconnected 等）→ 归为流不完整
-            error_category = ErrorCategory.STREAM_INCOMPLETE.value
         status = "error"
-    elif is_sse and drain.get("stream_truncated"):
-        # 连接提前断（无 done marker）或缓冲丢弃 → 视为不完整，即使异常信息已存在
+        if is_sse and error_category == ErrorCategory.UNKNOWN.value:
+            error_category = ErrorCategory.STREAM_INCOMPLETE.value
+    elif not is_sse and (http_status != 200 or not answer_text):
+        status = "error"
+        error_category = ErrorCategory.STREAM_PROTOCOL.value
+        error_msg = f"非 SSE 响应，Content-Type={content_type!r}"
+    elif not answer_text and first_event_at is None:
         status = "error"
         error_category = ErrorCategory.STREAM_INCOMPLETE.value
-        error_msg = error_msg or "流式响应不完整"
-    elif error_msg:
-        status = "error"
-    elif not is_sse:
-        if http_status == 200 and answer_text:
-            # P0：使用已计算的宽松 correct（不再重复硬编码比对）
-            status = "pass" if correct else "fail"
-            error_category = (
-                ErrorCategory.NONE.value
-                if correct
-                else ErrorCategory.ANSWER_MISMATCH.value
-            )
-        else:
-            status = "error"
-            error_category = ErrorCategory.STREAM_PROTOCOL.value
-            error_msg = f"非 SSE 响应，Content-Type={content_type!r}"
     else:
-        # P0：SSE 路径同样使用已计算的宽松 correct（统一 text 和 stream 答案判定）
-        if drain.get("stream_truncated"):
-            # 连接提前断（无 done marker）或缓冲丢弃 → 视为不完整，即使答案已完整也不再判 pass
-            status = "error"
-            error_category = ErrorCategory.STREAM_INCOMPLETE.value
-            error_msg = error_msg or "流式响应不完整"
-        elif answer_text:
-            status = "pass" if correct else "fail"
-            error_category = (
-                ErrorCategory.NONE.value
-                if correct
-                else ErrorCategory.ANSWER_MISMATCH.value
-            )
-        elif first_event_at:
-            status = "fail"
-            error_category = ErrorCategory.ANSWER_MISMATCH.value
-        else:
-            status = "error"
-            error_category = ErrorCategory.STREAM_INCOMPLETE.value
-
-    if (
-        "text/event-stream" in (content_type or "").lower()
-        and error_category == ErrorCategory.UNKNOWN.value
-    ):
-        error_category = ErrorCategory.STREAM_INCOMPLETE.value
+        status = "pass" if correct and answer_text else "fail"
+        error_category = (
+            ErrorCategory.NONE.value
+            if status == "pass"
+            else ErrorCategory.ANSWER_MISMATCH.value
+        )
 
     return {
         "status": status,
         "http_status": http_status,
         "elapsed_seconds": elapsed,
         "ttft_seconds": ttft,
+        "first_text_seconds": (
+            round(first_text_at - start, 3) if first_text_at is not None else None
+        ),
         "response_model": response_model,
         "content_type": content_type,
         "event_count": event_count,
@@ -1666,11 +1674,11 @@ def probe_tier(
 
     if stealth:
         time.sleep(random.uniform(STEALTH_JITTER_MIN, STEALTH_JITTER_MAX))
-    start = time.time()
+    start = time.perf_counter()
     resp = _http_request(
         url, method, headers, body, timeout, skip_tls_verify, max_retries
     )
-    elapsed = round(time.time() - start, 2)
+    elapsed = round(time.perf_counter() - start, 2)
 
     # 连接层失败（网络/TLS/超时）
     if resp.error_category is not None:
@@ -1826,11 +1834,11 @@ def fetch_models(
     if p.app_type == "claude":
         headers.update(_claude_code_headers(user_agent))
 
-    start = time.time()
+    start = time.perf_counter()
     resp = _http_request(
         url, "GET", headers, None, timeout, skip_tls_verify, max_retries
     )
-    elapsed = round(time.time() - start, 2)
+    elapsed = round(time.perf_counter() - start, 2)
 
     if resp.error_category is not None:
         return {
@@ -1898,9 +1906,9 @@ def probe_model_metadata(
     if p.app_type == "claude":
         headers.update(_claude_code_headers(user_agent))
 
-    start = time.time()
+    start = time.perf_counter()
     resp = _http_request(url, "GET", headers, None, timeout, skip_tls_verify)
-    elapsed = round(time.time() - start, 2)
+    elapsed = round(time.perf_counter() - start, 2)
 
     _unavail = lambda cat, msg: {
         "status": "unavailable",
@@ -1990,16 +1998,8 @@ def probe_model_metadata(
 
 
 def _build_context_filler(target_chars: int) -> str:
-    """构造约 target_chars 字符的填充文本（英文单词，空格分隔，便于 tokenizer 切分）。
-
-    按 1 字符 ≈ 1 token 的上界逼近真·tokens，不做 tokenizer 依赖。
-    """
-    # 用短单词循环填充：每个 "word " 约 5 字符，token 数 ≈ 字符数 / 4
-    # 为逼近 1 char ≈ 1 token，用更碎的字母+空格
-    # 最终策略：重复 "a " 直到足够长度（2 字符 ≈ 1 token，保守但简单）
-    repeat_unit = "a "
-    count = target_chars // len(repeat_unit)
-    return (repeat_unit * count)[:target_chars]
+    """构造指定字符数的填充文本。"""
+    return ("a " * ((target_chars + 1) // 2))[:target_chars]
 
 
 def probe_context_smoke(
@@ -2013,33 +2013,15 @@ def probe_context_smoke(
     """发一次大上下文请求，验证供应商是否接受该体量的输入。
 
     target_chars: 目标字符数（如 524288 对应 512k）
-    使用 1 字符≈1 token 上界逼近真·tokens；报告写 estimate 不写假精确值。
-    仅 claude（含 openrouter chat）路径；其它 app_type 返回 unsupported。
+    只报告字符数，不推断实际 token 数。
+    支持 Messages 与 Chat 协议，暂不支持 Responses。
     """
-    te = f"~{target_chars} chars (≥{target_chars} tokens upper bound, 1char≈1token)"
-    # P0 修复：协议枚举决定是否支持 context smoke（替代旧的仅按 app_type 限制）
-    proto = getattr(p, "protocol", Protocol.UNKNOWN)
-    if isinstance(proto, str):
-        proto = (
-            Protocol(proto)
-            if proto in Protocol._value2member_map_
-            else Protocol.UNKNOWN
-        )
-    # Anthropic messages + OpenAI chat 兼容站支持大上下文；responses（codex）暂不支持
-    supported_proto = proto in (
-        Protocol.ANTHROPIC_MESSAGES,
-        Protocol.OPENAI_CHAT_COMPLETIONS,
-        Protocol.UNKNOWN,
-    )
-    # 向后兼容：旧数据无 protocol 时，claude / openrouter 仍支持；codex（responses）不支持
-    if proto == Protocol.UNKNOWN:
-        supported_proto = (
-            p.app_type == "claude" or p.is_openrouter or p.app_type == "openclaw"
-        )
-    if not supported_proto or (
-        p.app_type not in ("claude", "openclaw")
+    te = f"~{target_chars} chars (token count not measured)"
+    proto = _resolve_protocol(p)
+    if proto == Protocol.OPENAI_RESPONSES or (
+        p.protocol == Protocol.UNKNOWN
+        and p.app_type not in ("claude", "openclaw")
         and not p.is_openrouter
-        and proto == Protocol.OPENAI_RESPONSES
     ):
         return {
             "status": "unsupported",
@@ -2047,82 +2029,29 @@ def probe_context_smoke(
             "token_estimate": te,
             "http_status": None,
             "error_category": ErrorCategory.NONE.value,
-            "error": f"context smoke 暂不支持协议 protocol={proto.value if isinstance(proto, Protocol) else proto}, app_type={p.app_type}",
+            "error": f"context smoke 暂不支持协议 protocol={proto.value}, app_type={p.app_type}",
             "elapsed_seconds": 0,
         }
 
     filler = _build_context_filler(target_chars)
     prompt = f"{filler}\n\nWhat is 2+3? Reply with only the number."
-    url, method, headers, _ = build_probe_request(
-        p,
-        ModelTier("default", model_id, model_id),
+    url = _build_proto_url(p, proto)
+    headers = _probe_headers(p, proto, user_agent)
+    payload = _build_proto_payload(
+        proto,
+        model_id,
+        prompt,
         max_tokens=PROBE_MAX_TOKENS,
-        disable_thinking=True,
-        user_agent=user_agent,
+        stream=False,
+        suppress=proto != Protocol.OPENAI_CHAT_COMPLETIONS,
     )
-    if not url:
-        return {
-            "status": "error",
-            "approx_input_chars": len(prompt),
-            "token_estimate": te,
-            "http_status": None,
-            "error_category": ErrorCategory.UNKNOWN.value,
-            "error": "无法构造请求 URL",
-            "elapsed_seconds": 0,
-        }
-
-    # P0 修复：context smoke 请求构造按协议分支（不再写死 Anthropic body）
-    # 协议已在前面检查（supported_proto），构造时按 protocol 构造正确格式
-    proto = getattr(p, "protocol", Protocol.UNKNOWN)
-    if isinstance(proto, str):
-        proto = (
-            Protocol(proto)
-            if proto in Protocol._value2member_map_
-            else Protocol.UNKNOWN
-        )
-    # 构造消息内容：包含填充文本 + 问题
-    content_text = f"{filler}\n\nWhat is 2+3? Reply with only the number."
-
-    if proto == Protocol.ANTHROPIC_MESSAGES or (
-        proto == Protocol.UNKNOWN and p.app_type == "claude"
-    ):
-        payload = {
-            "model": model_id,
-            "max_tokens": PROBE_MAX_TOKENS,
-            "messages": [{"role": "user", "content": content_text}],
-            "thinking": {"type": "disabled"},
-        }
-    elif proto == Protocol.OPENAI_CHAT_COMPLETIONS or (
-        proto == Protocol.UNKNOWN and (p.is_openrouter or p.app_type == "openclaw")
-    ):
-        # OpenAI chat 兼容：不发 Anthropic 特有的 thinking.disabled
-        payload = {
-            "model": model_id,
-            "max_tokens": PROBE_MAX_TOKENS,
-            "messages": [{"role": "user", "content": content_text}],
-        }
-    elif proto == Protocol.OPENAI_RESPONSES:
-        # Responses API 不支持 messages 格式的大上下文（暂不处理此分支，已在上面排除）
-        payload = {
-            "model": model_id,
-            "max_output_tokens": PROBE_MAX_TOKENS,
-            "input": content_text,
-        }
-    else:
-        # �知协议兜底（同 Anthropic 格式，确保不发无效请求）
-        payload = {
-            "model": model_id,
-            "max_tokens": PROBE_MAX_TOKENS,
-            "messages": [{"role": "user", "content": content_text}],
-            "thinking": {"type": "disabled"},
-        }
     body = json.dumps(payload).encode()
 
     # 大 body 上传慢：超时至少 120s
     smoke_timeout = max(timeout, 120)
-    start = time.time()
-    resp = _http_request(url, method, headers, body, smoke_timeout, skip_tls_verify)
-    elapsed = round(time.time() - start, 2)
+    start = time.perf_counter()
+    resp = _http_request(url, "POST", headers, body, smoke_timeout, skip_tls_verify)
+    elapsed = round(time.perf_counter() - start, 2)
 
     if resp.error_category is not None:
         st = "timeout" if "time" in (resp.error_msg or "").lower() else "error"
@@ -2203,24 +2132,6 @@ def _probe_tools(
       rejected  — 400/协议拒 tools
       unknown   — 其它
     """
-    url, method, headers, _ = build_probe_request(
-        p,
-        ModelTier("default", model_id, model_id),
-        max_tokens=max(PROBE_MAX_TOKENS, 64),
-        disable_thinking=True,
-        user_agent=user_agent,
-    )
-    if not url:
-        return {
-            "status": "error",
-            "protocol_support": "unknown",
-            "tool_name_seen": None,
-            "http_status": None,
-            "error_category": ErrorCategory.UNKNOWN.value,
-            "error": "无法构造请求 URL",
-            "evidence": "",
-        }
-
     prompt = (
         f"You must call the tool {_TOOL_NAME} to answer. "
         "Do not answer with a bare number; invoke the tool."
@@ -2288,10 +2199,12 @@ def _probe_tools(
             "evidence": f"app_type={p.app_type}",
         }
 
+    url = _build_proto_url(p, proto)
+    headers = _probe_headers(p, proto, user_agent)
     body = json.dumps(payload).encode()
-    start = time.time()
-    resp = _http_request(url, method, headers, body, timeout, skip_tls_verify)
-    elapsed = round(time.time() - start, 2)
+    start = time.perf_counter()
+    resp = _http_request(url, "POST", headers, body, timeout, skip_tls_verify)
+    elapsed = round(time.perf_counter() - start, 2)
 
     if resp.error_category is not None:
         return {
@@ -2383,23 +2296,6 @@ def _probe_vision(
     user_agent: str | None = None,
 ) -> dict:
     """可选 vision 探测：发 1x1 PNG，问主色（宽松判定）。"""
-    url, method, headers, _ = build_probe_request(
-        p,
-        ModelTier("default", model_id, model_id),
-        max_tokens=32,
-        disable_thinking=True,
-        user_agent=user_agent,
-    )
-    if not url:
-        return {
-            "status": "error",
-            "http_status": None,
-            "error_category": ErrorCategory.UNKNOWN.value,
-            "error": "无法构造请求 URL",
-            "answer": "",
-            "evidence": "",
-        }
-
     q = "What is the main color of this image? Reply with one English color word only."
     proto = _resolve_protocol(p)
     if proto == Protocol.UNKNOWN and p.app_type == "claude":
@@ -2455,10 +2351,12 @@ def _probe_vision(
             "evidence": f"app_type={p.app_type}",
         }
 
+    url = _build_proto_url(p, proto)
+    headers = _probe_headers(p, proto, user_agent)
     body = json.dumps(payload).encode()
-    start = time.time()
-    resp = _http_request(url, method, headers, body, timeout, skip_tls_verify)
-    elapsed = round(time.time() - start, 2)
+    start = time.perf_counter()
+    resp = _http_request(url, "POST", headers, body, timeout, skip_tls_verify)
+    elapsed = round(time.perf_counter() - start, 2)
 
     if resp.error_category is not None:
         return {
@@ -2567,50 +2465,19 @@ def _collect_models_for_probe(p, fetch_result, source):
     return out
 
 
-def _probe_one_model(p, model_id, args, deep):
-    """对单个模型做轻量或深度探测，返回结构化 dict。
-
-    轻量: 仅 text（probe_tier，2+3 题）
-    深度: text + streaming + metadata + thinking + tools（12356，跳过 context/vision）
-    """
-    mt = getattr(args, "probe_max_tokens", PROBE_MAX_TOKENS)
-    dt = not getattr(args, "probe_enable_thinking", False)
-    ua = getattr(args, "user_agent", None)
-    to = args.timeout
-    tls = args.skip_tls_verify
+def _probe_one_model(p, model_id, args):
+    """对单个模型做轻量 text 探测（list-models --probe 唯一调用形态）。"""
     ip = rebuild_provider_for_inspect(p, model_id)
-    tier = ip.tiers[0]
-
-    text_result, text_raw = _inspect_text(
-        ip, tier, to, tls, max_tokens=mt, disable_thinking=dt, user_agent=ua
-    )
-    out = {"model": model_id, "text": text_result}
-    if not deep:
-        return out
-
-    out["streaming"] = probe_stream(
+    text_result, _raw = _inspect_text(
         ip,
-        tier,
-        to,
-        tls,
-        ttft_timeout=getattr(args, "ttft_timeout", None),
-        max_tokens=mt,
-        disable_thinking=dt,
-        user_agent=ua,
+        ip.tiers[0],
+        args.timeout,
+        args.skip_tls_verify,
+        max_tokens=getattr(args, "probe_max_tokens", PROBE_MAX_TOKENS),
+        disable_thinking=not getattr(args, "probe_enable_thinking", False),
+        user_agent=getattr(args, "user_agent", None),
     )
-    out["metadata"] = probe_model_metadata(
-        ip, re.sub(r"\[.*?\]$", "", model_id), to, tls, user_agent=ua
-    )
-    out["thinking"] = _inspect_thinking(
-        ip, tier, text_raw, to, tls, max_tokens=mt, user_agent=ua
-    )
-    # thinking 块附带的 _enabled_raw_body（最长 8000 字符）不进 schema，剥掉
-    if isinstance(out["thinking"], dict):
-        out["thinking"].pop("_enabled_raw_body", None)
-    out["tools"] = _probe_tools(
-        ip, re.sub(r"\[.*?\]$", "", model_id), to, tls, user_agent=ua
-    )
-    return out
+    return {"model": model_id, "text": text_result}
 
 
 # --- from check_ccswitch_health.py:2652-2947 ---
@@ -3036,27 +2903,31 @@ def _inspect_one_model(
         if isinstance(tools_result, dict)
         else ""
     )
+    resolved = _resolve_protocol(inspect_p)
     backend_origin = _detect_cloud_backend(
-        merged_headers, f"{auth_body}\n{tools_ev}", _resolve_protocol(inspect_p)
+        merged_headers, f"{auth_body}\n{tools_ev}", resolved
     )
 
-    crosspack = _detect_crosspack_fields(
-        auth_body, inspect_p.app_type, inspect_p.protocol
-    )
+    crosspack = _detect_crosspack_fields(auth_body, inspect_p.app_type, resolved)
     enabled_body = (
         thinking_result.pop("_enabled_raw_body", "")
         if isinstance(thinking_result, dict)
         else ""
     )
-    sigs = _extract_thinking_signatures(enabled_body, inspect_p.protocol)
+    sigs = _extract_thinking_signatures(enabled_body, resolved)
     thinking_signature = {
         "has_valid_signature": _has_valid_thinking_signature(sigs),
         "blocks": sigs,
     }
     # P1: usage 自洽静态校验（复用 text_raw 的 usage + answer，零新请求）
-    _usage = (text_raw or {}).get("usage") if text_raw else None
-    _answer = (text_raw or {}).get("answer", "") if text_raw else ""
-    usage_consistency = _check_usage_consistency(_usage, _answer, inspect_p.app_type)
+    raw = text_raw or {}
+    usage_consistency = _check_usage_consistency(
+        raw.get("usage"),
+        raw.get("answer", ""),
+        inspect_p.app_type,
+        has_reasoning_signal=bool(raw.get("has_thinking_signal")),
+        protocol=resolved,
+    )
     # P2-A: 缓存回放/钳温双发探测（可选 --include cache-replay；2 次新请求）
     cache_replay = {
         "suspicious": False,

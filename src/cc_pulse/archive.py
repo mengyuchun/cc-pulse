@@ -10,6 +10,9 @@ import os
 import re
 import tempfile
 import time
+from collections import deque
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 
 from cc_pulse.output import _pad, _sanitize_for_terminal
 
@@ -49,18 +52,81 @@ def archive_path(override: str | None = None) -> str:
 
 
 def append_record(path: str, record: dict) -> None:
-    """确保父目录存在，追加一行 JSON + 换行，flush。IO 失败照常抛异常。"""
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        f.flush()
+    append_records(path, (record,))
+
+
+@contextmanager
+def _archive_lock(path: str, *, reading: bool = False):
+    parent = os.path.dirname(os.path.realpath(path))
+    if os.name == "nt":
+        import ctypes
+        import hashlib
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateMutexW.argtypes = (
+            wintypes.LPVOID,
+            wintypes.BOOL,
+            wintypes.LPCWSTR,
+        )
+        kernel.CreateMutexW.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        digest = hashlib.sha256(os.fsencode(os.path.normcase(parent))).hexdigest()
+        handle = kernel.CreateMutexW(None, False, f"Global\\CC-Pulse-archive-{digest}")
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if kernel.WaitForSingleObject(handle, 0xFFFFFFFF) not in (0, 0x80):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                yield
+            finally:
+                kernel.ReleaseMutex(handle)
+        finally:
+            kernel.CloseHandle(handle)
+    else:
+        import fcntl
+
+        # 锁文件独立于归档，轮转替换归档时仍持有同一把锁。
+        lock_path = os.path.realpath(path) + ".lock"
+        try:
+            lock = open(lock_path, "rb" if reading else "a+b")
+        except FileNotFoundError:
+            if not reading:
+                raise
+            # 旧归档或只读副本没有配套锁文件，读取不在其目录创建文件。
+            yield
+            return
+        with lock:
+            fcntl.flock(lock, fcntl.LOCK_SH if reading else fcntl.LOCK_EX)
+            yield
+
+
+def append_records(path: str, records: Iterable[dict], *, rotate: bool = False) -> None:
+    path = os.path.realpath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with _archive_lock(path):
+        with open(path, "a", encoding="utf-8") as f:
+            f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
+        if rotate:
+            _trim_archive(path, DEFAULT_MAX_RECORDS)
 
 
 def load_records(path: str) -> list[dict]:
     """逐行解析 JSONL，损坏行跳过；文件不存在返回 []。"""
-    if not os.path.exists(path):
-        return []
-    out = []
+    return list(_iter_records(path))
+
+
+def _iter_records(path: str) -> Iterator[dict]:
+    if os.path.exists(path):
+        with _archive_lock(path, reading=True):
+            yield from _read_records(path)
+
+
+def _read_records(path: str) -> Iterator[dict]:
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -71,8 +137,7 @@ def load_records(path: str) -> list[dict]:
             except (json.JSONDecodeError, TypeError):
                 continue
             if isinstance(rec, dict):
-                out.append(rec)
-    return out
+                yield rec
 
 
 # 归档轮转：长期使用防止 JSONL 无限膨胀
@@ -89,19 +154,36 @@ def trim_archive(path: str, max_records: int = DEFAULT_MAX_RECORDS) -> int:
     if not os.path.exists(path):
         return 0
     try:
-        if os.path.getsize(path) < _TRIM_CHECK_BYTES:
-            return 0
-        recs = load_records(path)
-        if len(recs) <= max_records:
-            return 0
-        keep = recs[-max_records:]
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in keep)
-        os.replace(tmp, path)
-        return len(recs) - len(keep)
+        path = os.path.realpath(path)
+        with _archive_lock(path):
+            return _trim_archive(path, max_records)
     except OSError:
         return 0
+
+
+def _trim_archive(path: str, max_records: int) -> int:
+    if os.path.getsize(path) < _TRIM_CHECK_BYTES or max_records <= 0:
+        return 0
+    keep = deque(maxlen=max_records)
+    total = 0
+    for rec in _read_records(path):
+        keep.append(rec)
+        total += 1
+    if total <= max_records:
+        return 0
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=os.path.dirname(path), delete=False
+        ) as f:
+            tmp = f.name
+            f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in keep)
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            os.unlink(tmp)
+    return total - len(keep)
 
 
 def _percentile(sorted_vals: list[float], p: float) -> float | None:
@@ -127,12 +209,8 @@ def _day_key(ts) -> str | None:
         return None
 
 
-# 测试数据供应商名（从归档聚合中排除，防止测试运行污染真实趋势）
-_TEST_PROVIDERS = {"Mock-Provider", "Prov-A", "Prov-B", "Prov-C"}
-
-
 def build_trend(
-    records: list[dict],
+    records: Iterable[dict],
     since_ts: int | None = None,
     provider: str | None = None,
     model: str | None = None,
@@ -140,11 +218,12 @@ def build_trend(
 ) -> dict:
     """按供应商聚合成功率/延迟分位/错误分类/按天趋势；since/provider/model 过滤收窄。
 
-    默认排除测试数据供应商（Mock-Provider/Prov-A/B/C），避免测试运行污染真实趋势。
+    仅排除显式标记 is_test=true 的测试记录。
     """
-    recs = []
+    total_records = 0
+    buckets: dict[str, dict] = {}
     for r in records:
-        if not include_test and r.get("provider") in _TEST_PROVIDERS:
+        if not include_test and r.get("is_test") is True:
             continue
         if since_ts is not None:
             try:
@@ -156,10 +235,7 @@ def build_trend(
             continue
         if model is not None and r.get("model") != model:
             continue
-        recs.append(r)
-
-    buckets: dict[str, dict] = {}
-    for r in recs:
+        total_records += 1
         p = r.get("provider") or "?"
         b = buckets.setdefault(
             p,
@@ -237,7 +313,11 @@ def build_trend(
     window_start: str | None = None
     if since_ts is not None:
         window_start = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(since_ts))
-    return {"providers": providers, "total": len(recs), "window_start": window_start}
+    return {
+        "providers": providers,
+        "total": total_records,
+        "window_start": window_start,
+    }
 
 
 def format_trend_human(trend: dict) -> str:
@@ -283,7 +363,7 @@ def run_trend(args, say) -> int:
         return 2
     path = archive_path(getattr(args, "archive", None))
     trend = build_trend(
-        load_records(path),
+        _iter_records(path),
         since_ts=since_ts,
         provider=getattr(args, "provider", None) or None,
         model=getattr(args, "model", None) or None,

@@ -3,11 +3,11 @@
 import json
 import os
 import re
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from cc_pulse.output import _pad
+from cc_pulse.probe import TIER_ENV_KEYS, TIER_ORDER, ModelTier, Provider
 
 # env 变量 → (tool, 配置取值类别)
 # 取值类别: base_url=供应商 base_url；token=供应商 api_key；tier:xxx=对应档位模型
@@ -130,24 +130,6 @@ def env_check_findings(providers: list, environ: dict | None = None) -> list[dic
     return findings
 
 
-@dataclass(frozen=True)
-class _StandaloneTier:
-    tier: str
-    model: str
-    raw_model: str = ""
-
-
-@dataclass(frozen=True)
-class _StandaloneProvider:
-    name: str
-    app_type: str
-    base_url: str
-    api_key: str = ""
-    auth_mode: str = "apikey"
-    tiers: list = field(default_factory=list)
-    is_current: bool = True
-
-
 def _load_toml_minimal(path: Path) -> dict[str, Any]:
     """加载 TOML（3.11+ 用 tomllib，3.10 用纯标准库安全子集解析器）。"""
     raw = path.read_text(encoding="utf-8", errors="replace")
@@ -191,138 +173,114 @@ def _load_toml_minimal(path: Path) -> dict[str, Any]:
     return root
 
 
-def load_standalone_env_providers(home_dir: Path | None = None) -> list:
-    """无 cc-switch.db 时读取本地原生配置文件用于 env-check：
-    - ~/.claude/settings.json（env 块）
-    - ~/.codex/config.toml + ~/.codex/auth.json
-    - ~/.cc-pulse/providers.toml（可选）
-    """
-    home = Path.home() if home_dir is None else Path(home_dir)
-    out: list = []
+def _read_config(path: Path) -> dict:
+    """可选配置不存在或不可解析时继续读取下一来源。"""
+    try:
+        if path.suffix == ".toml":
+            return _load_toml_minimal(path)
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
 
-    pulse_toml = home / ".cc-pulse" / "providers.toml"
-    if pulse_toml.exists():
-        try:
-            data = _load_toml_minimal(pulse_toml)
-            provs = data.get("providers")
-            items = provs.items() if isinstance(provs, dict) else []
-            for pname, pcfg in items:
-                if not isinstance(pcfg, dict):
-                    continue
-                base = str(pcfg.get("base_url") or "").strip()
-                key = str(pcfg.get("api_key") or "").strip()
-                if not key and pcfg.get("api_key_env"):
-                    key = os.environ.get(str(pcfg["api_key_env"]), "").strip()
-                app_type = str(
-                    pcfg.get("app_type") or pcfg.get("type") or "claude"
-                ).strip()
-                model = str(pcfg.get("model") or "").strip()
-                tiers = []
-                for tname in ("haiku", "sonnet", "opus", "fable", "default"):
-                    tm = str(pcfg.get(tname) or "").strip()
-                    if tm:
-                        tiers.append(_StandaloneTier(tname, tm, tm))
-                if not tiers and model:
-                    tiers.append(_StandaloneTier("default", model, model))
-                if base or key or tiers:
-                    out.append(
-                        _StandaloneProvider(
-                            name=str(pname),
-                            app_type=app_type,
-                            base_url=base,
-                            api_key=key,
-                            auth_mode=str(pcfg.get("auth_mode") or "authtoken"),
-                            tiers=tiers,
-                            is_current=bool(pcfg.get("is_current", True)),
-                        )
-                    )
-        except (OSError, ValueError, TypeError):
-            pass
 
-    claude_settings = home / ".claude" / "settings.json"
-    if claude_settings.exists():
-        try:
-            cfg = json.loads(
-                claude_settings.read_text(encoding="utf-8", errors="replace")
-            )
-            env = cfg.get("env") if isinstance(cfg, dict) else None
-            if isinstance(env, dict):
-                base = str(env.get("ANTHROPIC_BASE_URL") or "").strip()
-                token = str(
-                    env.get("ANTHROPIC_AUTH_TOKEN")
-                    or env.get("ANTHROPIC_API_KEY")
-                    or ""
-                ).strip()
-                tiers = []
-                for tier_name, key in (
-                    ("haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
-                    ("sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"),
-                    ("opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
-                    ("fable", "ANTHROPIC_DEFAULT_FABLE_MODEL"),
-                    ("default", "ANTHROPIC_MODEL"),
-                ):
-                    m = str(env.get(key) or "").strip()
-                    if m:
-                        tiers.append(_StandaloneTier(tier_name, m, m))
-                if base or token or tiers:
-                    out.append(
-                        _StandaloneProvider(
-                            name="claude-settings",
-                            app_type="claude",
-                            base_url=base,
-                            api_key=token,
-                            auth_mode="authtoken"
-                            if env.get("ANTHROPIC_AUTH_TOKEN")
-                            else "apikey",
-                            tiers=tiers,
-                            is_current=True,
-                        )
-                    )
-        except (OSError, ValueError, TypeError):
-            pass
-
-    codex_toml = home / ".codex" / "config.toml"
-    if codex_toml.exists():
-        try:
-            tdata = _load_toml_minimal(codex_toml)
-            mp_name = tdata.get("model_provider")
-            mp_tbl = (
-                (tdata.get("model_providers") or {}).get(mp_name, {}) if mp_name else {}
-            )
-            base = str(
-                (mp_tbl.get("base_url") if isinstance(mp_tbl, dict) else "")
-                or tdata.get("base_url")
-                or ""
-            ).strip()
-            model = str(tdata.get("model") or "").strip()
-            key = ""
-            codex_auth = home / ".codex" / "auth.json"
-            if codex_auth.exists():
-                try:
-                    adata = json.loads(
-                        codex_auth.read_text(encoding="utf-8", errors="replace")
-                    )
-                    if isinstance(adata, dict):
-                        key = str(adata.get("OPENAI_API_KEY") or "").strip()
-                except (OSError, ValueError, TypeError):
-                    pass
-            tiers = [_StandaloneTier("default", model, model)] if model else []
-            if base or key or tiers:
-                out.append(
-                    _StandaloneProvider(
-                        name=str(mp_name or "codex-config"),
-                        app_type="codex",
-                        base_url=base,
-                        api_key=key,
-                        auth_mode="authtoken",
-                        tiers=tiers,
-                        is_current=True,
-                    )
+def _pulse_providers(home: Path) -> list[Provider]:
+    tables = _read_config(home / ".cc-pulse/providers.toml").get("providers")
+    if not isinstance(tables, dict):
+        return []
+    providers = []
+    for name, cfg in tables.items():
+        if not isinstance(cfg, dict):
+            continue
+        base = str(cfg.get("base_url") or "").strip()
+        key = str(cfg.get("api_key") or "").strip()
+        if not key and cfg.get("api_key_env"):
+            key = os.environ.get(str(cfg["api_key_env"]), "").strip()
+        app = str(cfg.get("app_type") or cfg.get("type") or "claude").strip()
+        tiers = []
+        for tier in TIER_ORDER:
+            model = str(cfg.get(tier) or "").strip()
+            if model:
+                tiers.append(ModelTier(tier, model, model))
+        model = str(cfg.get("model") or "").strip()
+        if not tiers and model:
+            tiers.append(ModelTier("default", model, model))
+        if base or key or tiers:
+            providers.append(
+                Provider(
+                    name=name,
+                    app_type=app,
+                    base_url=base,
+                    api_key=key,
+                    auth_mode=str(cfg.get("auth_mode") or ""),
+                    tiers=tiers,
+                    is_current=bool(cfg.get("is_current", True)),
+                    in_failover=bool(cfg.get("in_failover", True)),
                 )
-        except (OSError, ValueError, TypeError):
-            pass
+            )
+    return providers
 
-    return out
+
+def _codex_provider(home: Path) -> Provider | None:
+    try:
+        cfg = _load_toml_minimal(home / ".codex/config.toml")
+    except (OSError, ValueError, TypeError):
+        return None
+    name = cfg.get("model_provider")
+    tables = cfg.get("model_providers")
+    table = (
+        tables.get(name) if isinstance(tables, dict) and isinstance(name, str) else None
+    )
+    base = table.get("base_url") if isinstance(table, dict) else None
+    base = str(base or cfg.get("base_url") or "").strip()
+    model = str(cfg.get("model") or "").strip()
+    key = str(
+        _read_config(home / ".codex/auth.json").get("OPENAI_API_KEY") or ""
+    ).strip()
+    if not (base or key or model):
+        return None
+    return Provider(
+        name=str(name or "codex-config"),
+        app_type="codex",
+        base_url=base,
+        api_key=key,
+        auth_mode="bearer",
+        is_current=True,
+        in_failover=True,
+        tiers=[ModelTier("default", model, model)] if model else [],
+    )
+
+
+def load_standalone_env_providers(home_dir: Path | None = None) -> list[Provider]:
+    """环境对比保留不完整配置和模型后缀。"""
+    home = Path.home() if home_dir is None else Path(home_dir)
+    providers = _pulse_providers(home)
+    env = _read_config(home / ".claude/settings.json").get("env")
+    if isinstance(env, dict):
+        base = str(env.get("ANTHROPIC_BASE_URL") or "").strip()
+        token = env.get("ANTHROPIC_AUTH_TOKEN")
+        key = str(token or env.get("ANTHROPIC_API_KEY") or "").strip()
+        tiers = []
+        for tier in TIER_ORDER:
+            model = str(env.get(TIER_ENV_KEYS[tier]) or "").strip()
+            if model:
+                tiers.append(ModelTier(tier, model, model))
+        if base or key or tiers:
+            providers.append(
+                Provider(
+                    "claude-settings",
+                    "claude",
+                    base,
+                    key,
+                    "authtoken" if token else "apikey",
+                    tiers,
+                    is_current=True,
+                )
+            )
+    codex = _codex_provider(home)
+    if codex:
+        providers.append(codex)
+    return providers
 
 
 def run_env_check(args: Any, providers: list, say: Any) -> int:

@@ -10,7 +10,7 @@
 
 [![Python](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/stdlib%20only-green.svg)](#)
-[![Tests](https://img.shields.io/badge/tests-597%20pass-brightgreen.svg)](#测试)
+[![Tests](https://img.shields.io/badge/tests-616%20pass-brightgreen.svg)](#测试)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 </div>
@@ -95,19 +95,19 @@ uvx cc-pulse inspect --base-url https://relay.example.com --api-key-env MY_RELAY
 
 ## 测试
 
-纯标准库单元测试 + 本地 mock HTTP 端到端测试（不触达任何真实供应商）。当前 **545 个 Python 测试 + 52 个 PS1 测试**：
+纯标准库单元测试 + 本地 mock HTTP 端到端测试（不触达任何真实供应商）。当前 **564 个 Python 测试 + 52 个 PS1 测试**：
 
 | 测试文件 | 用途 | 用例数 |
 |---|---|---|
-| `tests/test_ccpulse_full.py` | 主套件（Mock SSE / 多协议 / 端到端） | 403 |
-| `tests/test_archive_trend.py` | 探测归档与趋势聚合 | 54 |
-| `tests/test_authenticity.py` | P0 换芯字段 + thinking 签名校验 | 16 |
-| `tests/test_usage_consistency.py` | P1 usage 自洽 + 响应体结构化校验 | 21 |
-| `tests/test_cache_replay.py` | P2-A 高熵缓存回放/钳温双发 | 10 |
-| `tests/test_p0_protocol_fix.py` | P0 协议推断修复回归 | 4 |
-| `tests/test_env_check.py` | 环境变量覆盖检测 | 14 |
-| `tests/test_tui.py` | 跨平台 TUI 选择器 | 9 |
-| `tests/test_p0_p1_fixes.py` | 安全重定向、闭套接字 SSE、独立模式、交互菜单与战报卡 | 14 |
+| `tests/test_ccpulse_full.py` | 主套件（Mock SSE / 多协议 / 端到端） | 368 |
+| `tests/test_archive_trend.py` | 探测归档与趋势聚合 | 63 |
+| `tests/test_authenticity.py` | P0 换芯字段 + thinking 签名校验 | 20 |
+| `tests/test_usage_consistency.py` | P1 usage 自洽 + 响应体结构化校验 | 29 |
+| `tests/test_cache_replay.py` | P2-A 高熵缓存回放/钳温双发 | 11 |
+| `tests/test_p0_protocol_fix.py` | P0 协议推断修复回归 | 15 |
+| `tests/test_env_check.py` | 环境变量覆盖检测 | 15 |
+| `tests/test_tui.py` | 跨平台 TUI 选择器 | 14 |
+| `tests/test_p0_p1_fixes.py` | 网络边界、独立模式、交互菜单、战报卡与并发归档 | 29 |
 | `tests/test_ps1_launcher.py` | Windows PS1 启动器交互测试 | 52 |
 | `tests/test_docs_consistency.py` | 文档与代码一致性守卫 | — |
 

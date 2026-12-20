@@ -10,7 +10,7 @@ Don't trust HTTP 200. Verify that your API key actually answers, isn't silently 
 
 [![Python](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/stdlib%20only-green.svg)](#)
-[![Tests](https://img.shields.io/badge/tests-597%20pass-brightgreen.svg)](#tests)
+[![Tests](https://img.shields.io/badge/tests-616%20pass-brightgreen.svg)](#tests)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 </div>
@@ -95,19 +95,19 @@ Outputs a ≤25-line sanitized Markdown card (zero keys, zero full URLs) coverin
 
 ## Tests
 
-Pure-stdlib unit + local mock HTTP server end-to-end tests (zero real provider calls). Currently **545 Python tests + 52 PS1 tests**:
+Pure-stdlib unit + local mock HTTP server end-to-end tests (zero real provider calls). Currently **564 Python tests + 52 PS1 tests**:
 
 | Test file | Scope | Cases |
 |---|---|---|
-| `tests/test_ccpulse_full.py` | Core unit + E2E suite (Mock SSE / protocols) | 403 |
-| `tests/test_archive_trend.py` | Probe archive & trend aggregation | 54 |
-| `tests/test_authenticity.py` | P0 cross-pack & thinking signature checks | 16 |
-| `tests/test_usage_consistency.py` | P1 usage & response validation | 21 |
-| `tests/test_cache_replay.py` | P2-A high-entropy cache replay probe | 10 |
-| `tests/test_p0_protocol_fix.py` | P0 protocol inference regression | 4 |
-| `tests/test_env_check.py` | Environment override detection | 14 |
-| `tests/test_tui.py` | Cross-platform TUI selector | 9 |
-| `tests/test_p0_p1_fixes.py` | 3xx redirect safety, SSE, standalone, menu & card | 14 |
+| `tests/test_ccpulse_full.py` | Core unit + E2E suite (Mock SSE / protocols) | 368 |
+| `tests/test_archive_trend.py` | Probe archive & trend aggregation | 63 |
+| `tests/test_authenticity.py` | P0 cross-pack & thinking signature checks | 20 |
+| `tests/test_usage_consistency.py` | P1 usage & response validation | 29 |
+| `tests/test_cache_replay.py` | P2-A high-entropy cache replay probe | 11 |
+| `tests/test_p0_protocol_fix.py` | P0 protocol inference regression | 15 |
+| `tests/test_env_check.py` | Environment override detection | 15 |
+| `tests/test_tui.py` | Cross-platform TUI selector | 14 |
+| `tests/test_p0_p1_fixes.py` | Network safeguards, standalone mode, menu, card and concurrent archives | 29 |
 | `tests/test_ps1_launcher.py` | Windows PS1 launcher E2E | 52 |
 | `tests/test_docs_consistency.py` | Docs-to-code consistency guard | — |
 

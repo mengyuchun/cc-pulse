@@ -113,6 +113,40 @@ test("CLEAR_LINE 以 ESC[ 开头", mod._CLEAR_LINE.startswith("\x1b["))
 test("MOVE_UP 以 ESC[ 开头", mod._MOVE_UP.startswith("\x1b["))
 
 
+# ============ Unix 方向键驱动 select（回归：\x1b[A 不匹配 \x1bA） ============
+
+print("\n[Unit] select 接受 Unix 方向键序列")
+
+
+def _drive_select(keys, n=3):
+    """模拟 TTY，按序喂按键，返回 select 结果。"""
+    key_iter = iter(keys)
+    orig_tty, orig_getch, orig_print = mod._is_tty, mod._getch, mod._print_lines
+    mod._is_tty = lambda: True
+    mod._getch = lambda: next(key_iter)
+    mod._print_lines = lambda lines, redraw_from=0: None
+    try:
+        return mod.select([f"opt{i}" for i in range(n)])
+    finally:
+        mod._is_tty, mod._getch, mod._print_lines = orig_tty, orig_getch, orig_print
+
+
+result = _drive_select(["\x1b[B", "\r"])
+test("Unix ↓(ESC[B) 移动光标后回车选中第 2 项", result == [1], f"result={result!r}")
+
+result = _drive_select(["\x1b[B", "\x1b[A", "\r"])
+test("Unix ↓ 后 ↑(ESC[A) 回到第 1 项", result == [0], f"result={result!r}")
+
+result = _drive_select(["\x1b[B", " ", "\r"])
+test("Unix ↓ 后空格勾选第 2 项", result == [1], f"result={result!r}")
+
+result = _drive_select(["down", "\r"])
+test("Windows down 键码仍兼容", result == [1], f"result={result!r}")
+
+result = _drive_select(["\x1b[B", "\x1b"])
+test("ESC 取消返回 None", result is None, f"result={result!r}")
+
+
 # ============ 汇总 ============
 
 print(f"\n总计: {PASS} PASS, {FAIL} FAIL")
