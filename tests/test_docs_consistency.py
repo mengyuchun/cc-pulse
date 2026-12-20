@@ -25,7 +25,7 @@ DOCS = ["README.md", "README.en.md"]
 MAIN_MARKERS = {
     "env-check": "--no-db",
     "--base-url": "--api-key-env",
-    "--format card": "SKILL.md",
+    "--format card": "--compare",
     "cli-reference.md": "uvx",
 }
 REF_DOC = "docs/cli-reference.md"
@@ -47,49 +47,19 @@ REF_MARKERS = {
 }
 
 
-TEST_COUNT_ROW = re.compile(
-    r"^\|\s*`tests/([a-z0-9_]+\.py)`\s*\|.*\|\s*(\d+)\s*\|\s*$", re.M
-)
-TOTAL_ZH = re.compile(r"当前 \*\*(\d+) 个 Python 测试 \+ (\d+) 个 PS1 测试\*\*")
-TOTAL_EN = re.compile(r"Currently \*\*(\d+) Python tests \+ (\d+) PS1 tests\*\*")
-BADGE = re.compile(r"tests-(\d+)%20pass")
-
-
-def _readme_counts(text: str) -> tuple[dict, int, int, int] | None:
-    """解析 README 中的徽章/合计/明细；缺失返回 None。"""
-    badge = BADGE.search(text)
-    total = TOTAL_ZH.search(text) or TOTAL_EN.search(text)
-    if not badge or not total:
-        return None
-    rows = {f: int(n) for f, n in TEST_COUNT_ROW.findall(text)}
-    return rows, int(badge.group(1)), int(total.group(1)), int(total.group(2))
-
-
-def _check_counts(name: str, text: str) -> list[str]:
-    """数字自洽：徽章 == 明细求和 == 合计（防改一处漏一处）。"""
-    parsed = _readme_counts(text)
-    if parsed is None:
-        return [f"{name}: 缺少测试徽章或合计句"]
-    rows, badge, py_n, ps1_n = parsed
-    failures = []
-    ps1_row = rows.get("test_ps1_launcher.py")
-    if ps1_row is None:
-        failures.append(f"{name}: 测试表缺少 test_ps1_launcher.py 行")
-    elif ps1_row != ps1_n:
-        failures.append(f"{name}: PS1 明细 {ps1_row} != 合计 {ps1_n}")
-    py_sum = sum(v for k, v in rows.items() if k != "test_ps1_launcher.py")
-    if py_sum != py_n:
-        failures.append(f"{name}: Python 明细求和 {py_sum} != 合计 {py_n}")
-    if badge != py_n + ps1_n:
-        failures.append(f"{name}: 徽章 {badge} != 合计 {py_n + ps1_n}")
-    return failures
+WORKFLOW = "https://github.com/mengyuchun/cc-pulse/actions/workflows/ci.yml"
+BADGE = f"[![CI]({WORKFLOW}/badge.svg?branch=main)]({WORKFLOW})"
 
 
 def _actual_counts() -> dict[str, int]:
     """实际运行测试文件解析用例数（慢，仅 --counts / 环境变量时启用）。"""
     actual = {}
     for fname in sorted(os.listdir(os.path.join(ROOT, "tests"))):
-        if not fname.endswith(".py") or fname == "test_docs_consistency.py":
+        if (
+            not fname.startswith("test_")
+            or not fname.endswith(".py")
+            or fname == "test_docs_consistency.py"
+        ):
             continue
         proc = subprocess.run(
             [sys.executable, os.path.join("tests", fname)],
@@ -110,27 +80,10 @@ def _actual_counts() -> dict[str, int]:
             if hit:
                 n = int(hit[-1])
                 break
+        if proc.returncode or not n:
+            sys.exit(f"{fname}: 测试失败或未找到用例数（退出码 {proc.returncode}）")
         actual[fname] = n
     return actual
-
-
-def _check_actual(name: str, text: str) -> list[str]:
-    """明细行与实跑用例数比对。"""
-    parsed = _readme_counts(text)
-    if parsed is None:
-        return []
-    rows = parsed[0]
-    actual = _actual_counts()
-    failures = []
-    for fname, n in actual.items():
-        if fname not in rows:
-            failures.append(f"{name}: 测试表缺少 {fname} 行")
-        elif rows[fname] != n:
-            failures.append(f"{name}: {fname} 文档 {rows[fname]} != 实跑 {n}")
-    for fname in rows:
-        if fname not in actual:
-            failures.append(f"{name}: 测试表列了不存在的 {fname}")
-    return failures
 
 
 def _check_exit_codes(name: str, text: str) -> list[str]:
@@ -169,9 +122,10 @@ def check_doc(name: str) -> list[str]:
     for marker, companion in MAIN_MARKERS.items():
         if marker not in text or companion not in text:
             failures.append(f"{name}: 缺少 {marker} 或配套文案 {companion}")
-    failures.extend(_check_counts(name, text))
-    if "--counts" in sys.argv or os.environ.get("CC_PULSE_VERIFY_COUNTS"):
-        failures.extend(_check_actual(name, text))
+    if BADGE not in text or re.search(r"tests-\d+%20pass", text):
+        failures.append(f"{name}: 请使用 main 分支的 CI 状态徽章，移除固定测试数")
+    if "skills/cc-pulse/SKILL.md" in text:
+        failures.append(f"{name}: 仍引用已移出的 Skill")
     failures.extend(_check_exit_codes(name, text))
     return failures
 
@@ -201,7 +155,12 @@ def main() -> int:
             print(failure)
         print(f"\n✗ 文档漂移：{len(failures)} 处需修正")
         return 1
-    print("✓ 文档与代码一致 (核心参数、测试计数、退出码 0/1/2/3)")
+    if "--counts" in sys.argv or os.environ.get("CC_PULSE_VERIFY_COUNTS"):
+        counts = _actual_counts()
+        for suite, count in counts.items():
+            print(f"{suite}: {count}")
+        print(f"共 {sum(counts.values())} 个测试")
+    print("文档检查通过：核心参数、CI 徽章、退出码")
     return 0
 
 

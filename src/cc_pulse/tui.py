@@ -125,8 +125,7 @@ def select(
             for i in range(start, end):
                 mark = "✅" if checked[i] else "⬚"
                 arrow = "▸" if i == cursor else " "
-                extra = ""
-                lines.append(f"  {arrow} {mark} {options[i]}{extra}")
+                lines.append(f"  {arrow} {mark} {options[i]}")
             lines.append(
                 f"  [{sum(checked)}/{n}]" if multi else f"  [{cursor + 1}/{n}]"
             )

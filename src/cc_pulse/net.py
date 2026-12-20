@@ -1,7 +1,4 @@
-"""CC-Pulse 网络层：HTTP/SSE/错误分类/脱敏，无业务逻辑。
-
-从 check_ccswitch_health.py 拆出的纯网络层，依赖 stdlib + ccpulse_output。
-"""
+"""HTTP 请求、SSE 解析、错误分类与脱敏。"""
 
 import http.client
 import json
@@ -473,7 +470,7 @@ def _error_category_for_urlerror(exc: BaseException) -> str:
     return ErrorCategory.NETWORK.value
 
 
-# ---------- 流式探测 ----------
+# 流式探测
 
 # 各协议流式事件约定的"终止"信号：
 #   - Anthropic Messages：event: message_stop

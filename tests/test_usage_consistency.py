@@ -1,4 +1,4 @@
-"""P1 模型保真鉴别测试：usage 自洽静态校验。"""
+"""模型诊断：usage 自洽静态校验。"""
 
 import json
 import os
@@ -127,7 +127,7 @@ class AuthenticityVerdictWithUsageTest(unittest.TestCase):
         self.assertTrue(any("usage" in e.lower() or "计费" in e for e in ev))
 
     def test_all_clean_yields_clean(self):
-        """P0 clean + usage clean -> clean。"""
+        """协议与用量均正常 -> clean。"""
         auth = {
             "crosspack": {"suspicious": False, "findings": []},
             "thinking_signature": {"has_valid_signature": True},

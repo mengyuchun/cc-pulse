@@ -1,31 +1,26 @@
-# CC-Pulse CLI 完整参数与结构参考
+# CC-Pulse 命令参考
 
-本文档收录 CC-Pulse 的完整命令参数、JSON 输出字段、本地归档格式，以及仅供维护者本机桌面使用的辅助脚本说明（主 README 仅保留 10 秒快速上手路径）。
+## 子命令
 
----
+所有命令都可以在没有 `cc-switch.db` 的情况下运行。
 
-## 核心子命令
+| 命令 | 用途 |
+|---|---|
+| `env-check` | 检查环境变量是否覆盖本地配置，不发送网络请求 |
+| `check` | 校验随机算术题答案，按 `haiku → sonnet → opus → fable → default` 回退 |
+| `inspect` | 诊断文本、流式响应、模型路由、元数据、推理和工具调用，可选视觉和上下文测试 |
+| `list-models` | 获取模型列表，可用 `--probe` 逐个测试 |
+| `trend` | 统计本地归档中的成功率与 P50/P95 延迟 |
 
-| 子命令 | 定位 | 是否需要 `cc-switch.db` | 说明 |
-|---|---|---|---|
-| `env-check` | 零 Key 环境变量冲突排查 | 否（自动读原生配置或 DB） | 检测 shell 环境变量是否静默覆盖 `~/.claude/settings.json`、`~/.codex/config.toml` 或 `cc-switch.db` |
-| `check` | 多档回退批量可用性测活 | 否（支持 `--base-url` / 独立配置 / DB） | 按 `haiku → sonnet → opus → fable → default` 回退并校验动态算术题答案 |
-| `inspect` | 单模型 8 维深度诊断 + 防掺水 | 否（支持 `--base-url` / 独立配置 / DB） | 覆盖文本、TTFT 流式、路由一致性、元数据、Thinking、原生 `tool_use`、Vision、云后端归因及 P0/P1 保真鉴别 |
-| `list-models` | 模型目录拉取与轻量验真 | 否（支持 `--base-url` / 独立配置 / DB） | `GET /v1/models` 并可选 `--probe` 逐模型验证 |
-| `trend` | 本地探活历史趋势聚合 | 否 | 读取 `~/.cc-pulse/probe_history.jsonl` 聚合成功率与 P50/P95 延迟 |
+## 独立配置
 
----
-
-## 独立模式与无 DB 用法
-
-1. **临时单端点探测（不写配置、Key 不落命令行历史）**：
+1. **指定端点**：先在环境中设置 `MY_RELAY_KEY`。命令只传变量名。
    ```bash
-   export MY_RELAY_KEY="sk-..."
    cc-pulse inspect --base-url https://relay.example.com --api-key-env MY_RELAY_KEY --model claude-sonnet-4-5 --format card
    cc-pulse check --base-url https://relay.example.com --api-key-env MY_RELAY_KEY
    ```
 2. **自动发现独立配置**：
-   无 `cc-switch.db`（或显式传 `--no-db`）时按顺序自动加载：
+   默认数据库不存在或传入 `--no-db` 时，自动加载以下配置。若指定的 `--db` 路径不存在，`check` 在查找供应商时会报错，不会回退：
    - `~/.cc-pulse/providers.toml`
    - `~/.claude/settings.json`（`env` 块）
    - `~/.codex/config.toml` + `~/.codex/auth.json`
@@ -40,11 +35,9 @@ haiku = "claude-haiku-4-5"
 sonnet = "claude-sonnet-4-5"
 ```
 
----
+## 命令选项
 
-## 完整参数说明
-
-### 全局公共选项
+### 公共选项
 - `--db PATH`：指定 `cc-switch.db` 路径（默认 `~/.cc-switch/cc-switch.db`，严格只读 `?mode=ro`）
 - `--no-db`：强制不读取 `cc-switch.db`（仅用独立配置或 `--base-url`）
 - `--timeout N`：单请求超时秒数（默认 `30`）
@@ -72,9 +65,9 @@ sonnet = "claude-sonnet-4-5"
 - `--source {configured,listed,manual}`：模型来源（默认 `configured`；`--base-url` 单模型默认 `manual`）
 - `--keep-suffix`：保留 `[1M]` 等模型后缀
 - `--include DIMS`：显式指定维度：`text,streaming,model-consistency,protocol,error-classification,metadata,context,thinking,tools,vision,cache-replay`（默认不含 `context`/`vision`/`cache-replay`）
-- `--auth-full`：追加可选深度保真探针（`cache-replay`，不覆盖 `--include`）
+- `--auth-full`：追加缓存回放检查（`cache-replay`，不覆盖 `--include`）
 - `--probe-context {512k,1m}`：配合 `--include context` 使用（不会隐式触发）
-- `--format {human,json,card}` / `--human`：`card` 输出 ≤ 25 行脱敏 Markdown 战报卡
+- `--format {human,json,card}` / `--human`：`card` 输出 ≤ 25 行脱敏 Markdown 摘要
 - `--compare "ProvA/m1,ProvB/m2"`：多目标横向对比
 - `--quiet`：批量模式下输出纯 NDJSON（每模型一行，与 `--human` 互斥）
 - `--probe-delay SEC` / `--max-retries N`：批量限速间隔与 429 重试
@@ -86,8 +79,6 @@ sonnet = "claude-sonnet-4-5"
 - `trend`：`--since {24h,7d,30m}`、`--provider`、`--model`、`--include-test`（包含标记为 `is_test=true` 的记录，不按供应商名过滤；旧归档中未标记的测试记录也会计入统计）、`--archive`、`--json`
 - `env-check`：`--no-db`、`--json`
 
----
-
 ## 退出码契约
 
 | 码 | 含义 |
@@ -97,17 +88,13 @@ sonnet = "claude-sonnet-4-5"
 | 2 | 环境或参数错误（未找到配置或指定 `--db` 不存在 / 缺少必要参数 / `env-check` 检测到环境变量冲突） |
 | 3 | 全部失败（`check` 或 `inspect` 批量/`--compare` 所有目标均不可用） |
 
----
-
 ## 错误分类枚举（`error_category`）
 
 `none` · `network` · `tls` · `authentication` · `rate_limit` · `model_not_found` · `protocol_incompatible` · `server_error` · `invalid_response` · `answer_mismatch` · `stream_protocol` · `ttft_timeout` · `stream_incomplete` · `unknown`
 
----
+## 辅助脚本与归档
 
-## 维护者个人辅助工具（非主 CLI 核心）
-
-- **cc-switch 只读日志排查脚本**：`scripts/ccswitch_logs.py`（从主 CLI 迁出的 `history`、`stats`、`routing` 命令）：
+- **cc-switch 只读日志排查脚本**：`scripts/ccswitch_logs.py`：
   ```bash
   python scripts/ccswitch_logs.py history --fails --limit 30
   python scripts/ccswitch_logs.py stats --since 7d

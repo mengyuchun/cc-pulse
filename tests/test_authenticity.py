@@ -1,4 +1,4 @@
-"""P0 模型保真鉴别测试：换芯字段检测 + thinking 签名提取。"""
+"""模型诊断：换芯字段检测 + thinking 签名提取。"""
 
 import json
 import os

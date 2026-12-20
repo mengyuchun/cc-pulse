@@ -320,7 +320,7 @@ _h_auth_on = mod.format_inspect_human(
     }
 )
 test(
-    "human 已启用的 P2 探针结果显示 note 且无提示行",
+    "human 已启用的缓存回放检查结果显示 note 且无提示行",
     "缓存回放：双发答案不同" in _h_auth_on
     and "提示：使用 --auth-full" not in _h_auth_on,
     f"out={_h_auth_on[-400:]}",
@@ -2180,7 +2180,7 @@ try:
         j.get("vision", {}).get("status") == "skipped",
         f"vision={j.get('vision')}",
     )
-    # 保真鉴别 P0：报告含 authenticity 维度（换芯字段 + thinking 签名）
+    # 保真鉴别：报告含 authenticity 维度（换芯字段 + thinking 签名）
     auth = j.get("authenticity") or {}
     test(
         "inspect 报告含 authenticity 字段",
@@ -2204,13 +2204,13 @@ try:
         f"tsig={auth.get('thinking_signature')}",
     )
     test(
-        "authenticity 含 usage_consistency 子字段（P1）",
+        "authenticity 含 usage_consistency 子字段",
         isinstance(auth.get("usage_consistency"), dict)
         and "suspicious" in auth["usage_consistency"],
         f"usage_consistency={auth.get('usage_consistency')}",
     )
     test(
-        "authenticity 含 cache_replay 子字段（P2，默认未启用）",
+        "authenticity 含 cache_replay 子字段（默认未启用）",
         isinstance(auth.get("cache_replay"), dict)
         and "suspicious" in auth["cache_replay"],
         f"cache_replay={auth.get('cache_replay')}",
@@ -4113,7 +4113,7 @@ finally:
     srv.shutdown()
 
 
-# ============ P0：429 retry-after 解析 + 健康供应商推荐 ============
+# 429 retry-after 解析与健康供应商推荐
 
 print("\n[Unit] _parse_retry_after 限流恢复时间提取")
 if hasattr(mod, "_parse_retry_after"):

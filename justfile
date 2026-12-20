@@ -63,7 +63,7 @@ test-ps1:
 # 全部测试（主套件 + 保真探针专项 + PS1 + 环境检测 + 归档 + TUI + 文档守卫）
 test-all:
     {{PYTHON}} tests/test_ccpulse_full.py
-    {{PYTHON}} tests/test_p0_protocol_fix.py
+    {{PYTHON}} tests/test_protocol_and_streaming.py
     {{PYTHON}} tests/test_ps1_launcher.py
     {{PYTHON}} tests/test_env_check.py
     {{PYTHON}} tests/test_archive_trend.py
@@ -72,7 +72,7 @@ test-all:
     {{PYTHON}} tests/test_authenticity.py
     {{PYTHON}} tests/test_usage_consistency.py
     {{PYTHON}} tests/test_cache_replay.py
-    {{PYTHON}} tests/test_p0_p1_fixes.py
+    {{PYTHON}} tests/test_cli_and_network.py
 
 # 探测历史趋势（归档跨次聚合）
 trend:
@@ -87,11 +87,11 @@ lint:
     ruff check .
     ruff format --check .
 
-# 文档与代码一致性守卫：禁止 README 中出现 4 维 / 6 维等过时说法，并校验测试数字自洽
+# 检查文档中的命令、退出码和 CI 徽章
 lint-docs:
     {{PYTHON}} tests/test_docs_consistency.py
 
-# 文档守卫全量模式：额外实跑全部测试文件，比对 README 明细数字（慢，改测试后跑）
+# 实跑各测试套件并汇总用例数
 lint-docs-counts:
     {{PYTHON}} tests/test_docs_consistency.py --counts
 

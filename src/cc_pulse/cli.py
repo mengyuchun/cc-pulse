@@ -1,24 +1,5 @@
 #!/usr/bin/env python3
-"""
-CC-Pulse — cc-switch 供应商健康检测脚本（独立运行，不改 cc-switch 任何东西）
-
-直接只读 cc-switch 的 SQLite 数据库，对每个供应商的上游 endpoint 发一次
-真实问题探测请求，收集状态码、完整错误信息和实际回答内容。
-
-特点:
-  - 不依赖 cc-switch 运行状态（只读它的数据库）
-  - 不依赖 CLIProxyAPI（直接打上游）
-  - 批量并发 + 完整错误信息透传
-  - 认证头按 cc-switch 配置走（AUTH_TOKEN→Bearer，API_KEY→x-api-key）
-  - 路径拼接不去重（和真实 Claude Code 一致，muyuan.do/v1 → /v1/v1/messages）
-  - 模型多档回退：haiku→sonnet→opus→fable→default，每档结果都报告
-  - 探测真实问题：发 "2+3=?" 校验能否正确回答，而非只测连通
-
-用法:
-    python check_ccswitch_health.py
-    python check_ccswitch_health.py --failover-only --workers 8
-    python check_ccswitch_health.py check --type claude --timeout 60
-"""
+"""CC-Pulse 命令行入口：检查供应商、诊断模型并查询探测历史。"""
 
 import argparse
 import json
@@ -1398,7 +1379,6 @@ def format_inspect_human(r: dict) -> str:
     av = auth.get("verdict", "inconclusive")
     icon = {"clean": "✅", "suspicious": "⚠", "inconclusive": "·"}.get(av, "·")
     lines.append(f"  verdict：{icon} {av}")
-    # P0/P1 默认探针
     cp = auth.get("crosspack") or {}
     if cp.get("findings"):
         for f in cp["findings"]:
@@ -1445,7 +1425,7 @@ def format_inspect_human(r: dict) -> str:
 
 
 def format_inspect_card(r: dict) -> str:
-    """生成 ≤25 行的脱敏 Markdown 战报卡（不含 API Key 与敏感 URL）。"""
+    """生成 ≤25 行的脱敏 Markdown 摘要（不含 API Key 与敏感 URL）。"""
     prov = _sanitize_for_terminal(str(r.get("provider") or "unknown"))
     model = _sanitize_for_terminal(str(r.get("model") or "unknown"))
     proto = (r.get("protocol") or {}).get("detected", "unknown")
@@ -1511,7 +1491,7 @@ def format_inspect_card(r: dict) -> str:
     return "\n".join(lines)
 
 
-# ---------- 辅助摘要（--with-history 可选使用） ----------
+# --with-history 摘要
 
 
 def format_history_sidebar(db_path: str, provider_name: str, since: str = "24h") -> str:
@@ -1637,10 +1617,6 @@ def _make_common(suppress_defaults: bool):
         default=dflt(None),
         help="覆盖 User-Agent（默认用本机 claude --version 探测的版本）",
     )
-    # 注意：--probe-max-tokens / --probe-enable-thinking 故意不放进 common。
-    # common 会被主解析器继承，若把这两个加进去，主解析器会跟 list-models 的
-    # --probe 撞前缀歧义（--probe could match --probe-max-tokens, --probe-enable-thinking）。
-    # 这两个选项只对 check/inspect/list-models 有意义，挂在各子解析器上即可。
     common.add_argument(
         "--stainless-version",
         default=dflt(None),
@@ -1675,47 +1651,98 @@ def _add_standalone_endpoint_args(parser, *, include_model: bool = True) -> None
         )
 
 
+def _add_provider_type(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--type",
+        default="claude",
+        choices=["claude", "codex", "openclaw", "all"],
+        help="检测哪类供应商 (默认: claude)",
+    )
+
+
+def _add_provider_filters(parser: argparse.ArgumentParser) -> None:
+    _add_provider_type(parser)
+    parser.add_argument(
+        "--failover-only",
+        action="store_true",
+        help="只测故障转移队列里的供应商（含当前激活的）",
+    )
+    parser.add_argument(
+        "--current-only",
+        action="store_true",
+        help="只测当前激活的供应商（最窄；与 --failover-only 同时设时本项优先）",
+    )
+    parser.add_argument(
+        "--provider",
+        default=None,
+        help="按供应商名过滤（支持单个名、逗号分隔多个名或子串）",
+    )
+
+
+def _add_selector(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--select",
+        action="store_true",
+        help="交互式选择供应商（↑↓ 移动、空格多选、回车确认；非 TTY 自动忽略）",
+    )
+
+
+def _add_probe_budget(parser: argparse.ArgumentParser) -> None:
+    # 只在子命令注册，避免主解析器把 --probe 当成歧义前缀。
+    parser.add_argument(
+        "--probe-max-tokens",
+        type=int,
+        default=PROBE_MAX_TOKENS,
+        help=f"探测请求 max_tokens 预算（默认 {PROBE_MAX_TOKENS}，自然值；这是上限非实际消耗）",
+    )
+    parser.add_argument(
+        "--probe-enable-thinking",
+        action="store_true",
+        help="允许探测请求走 thinking 模式（默认禁用，避免 DeepSeek 等 thinking 模型耗光 max_tokens）",
+    )
+
+
+def _add_history_and_retry(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--with-history",
+        action="store_true",
+        help="附加 cc-switch 日志摘要（默认近 24h）",
+    )
+    parser.add_argument(
+        "--history-since",
+        default="24h",
+        help="--with-history 时间窗口（默认 24h；如 7d / 30m）",
+    )
+    parser.add_argument(
+        "--archive",
+        default=None,
+        help="探测历史归档路径（默认 ~/.cc-pulse/probe_history.jsonl）",
+    )
+    parser.add_argument(
+        "--retry",
+        type=int,
+        default=0,
+        help="网络层错误重试次数（默认 0 不重试，仅对 URLError/TimeoutError/OSError 生效）",
+    )
+
+
 def _build_parser():
     """构造 argparse，公共选项 + 核心子命令：check / list-models / inspect / env-check / trend。"""
     common = _make_common(suppress_defaults=True)  # 子解析器共用
     root_common = _make_common(suppress_defaults=False)  # 主解析器，提供真实默认值
 
     ap = argparse.ArgumentParser(
-        description="CC-Pulse：Claude Code / 编程代理中转站可用性与真实性 CLI 哨兵",
+        description="CC-Pulse：检查 API 可用性、模型响应和本地配置",
         parents=[root_common],
     )
     sub = ap.add_subparsers(dest="command")
 
     # check：日常健康检测（默认子命令，也可显式写 check）
     p_check = sub.add_parser(
-        "check", parents=[common], help="对供应商进行真实问题探测（默认行为）"
+        "check", parents=[common], help="检查供应商能否正确回答问题（默认）"
     )
-    p_check.add_argument(
-        "--type",
-        default="claude",
-        choices=["claude", "codex", "openclaw", "all"],
-        help="检测哪类供应商 (默认: claude)",
-    )
-    p_check.add_argument(
-        "--failover-only",
-        action="store_true",
-        help="只测故障转移队列里的供应商（含当前激活的）",
-    )
-    p_check.add_argument(
-        "--current-only",
-        action="store_true",
-        help="只测当前激活的供应商（最窄；与 --failover-only 同时设时本项优先）",
-    )
-    p_check.add_argument(
-        "--provider",
-        default=None,
-        help="按供应商名过滤（支持单个名、逗号分隔多个名或子串）",
-    )
-    p_check.add_argument(
-        "--select",
-        action="store_true",
-        help="交互式选择供应商（↑↓ 移动、空格多选、回车确认；非 TTY 自动忽略）",
-    )
+    _add_provider_filters(p_check)
+    _add_selector(p_check)
     p_check.add_argument(
         "--stealth",
         action="store_true",
@@ -1726,39 +1753,8 @@ def _build_parser():
         action="store_true",
         help="输出结构化 JSON 报告到 stdout（人类可读文本保留到 stderr）",
     )
-    p_check.add_argument(
-        "--with-history",
-        action="store_true",
-        help="每个供应商探测结果后附加 cc-switch 近 24h 日志摘要",
-    )
-    p_check.add_argument(
-        "--history-since",
-        default="24h",
-        help="--with-history 时间窗口（默认 24h；如 7d / 30m）",
-    )
-    p_check.add_argument(
-        "--archive",
-        default=None,
-        help="探测历史归档路径（默认 ~/.cc-pulse/probe_history.jsonl）",
-    )
-    p_check.add_argument(
-        "--retry",
-        type=int,
-        default=0,
-        help="网络层错误重试次数（默认 0 不重试，仅对 URLError/TimeoutError/OSError 生效）",
-    )
-    # 探测 token 预算：故意挂在 check 子解析器，不放 common（见 common 定义处说明）
-    p_check.add_argument(
-        "--probe-max-tokens",
-        type=int,
-        default=PROBE_MAX_TOKENS,
-        help=f"探测请求 max_tokens 预算（默认 {PROBE_MAX_TOKENS}，自然值；这是上限非实际消耗）",
-    )
-    p_check.add_argument(
-        "--probe-enable-thinking",
-        action="store_true",
-        help="允许探测请求走 thinking 模式（默认禁用，避免 DeepSeek 等 thinking 模型耗光 max_tokens）",
-    )
+    _add_history_and_retry(p_check)
+    _add_probe_budget(p_check)
     p_check.add_argument(
         "--alert-threshold",
         type=float,
@@ -1773,36 +1769,12 @@ def _build_parser():
         parents=[common],
         help="拉取每个供应商实际支持的模型列表（GET /v1/models）",
     )
-    p_lm.add_argument(
-        "--type",
-        default="claude",
-        choices=["claude", "codex", "openclaw", "all"],
-        help="检测哪类供应商 (默认: claude)",
-    )
-    p_lm.add_argument(
-        "--failover-only",
-        action="store_true",
-        help="只测故障转移队列里的供应商（含当前激活的）",
-    )
-    p_lm.add_argument(
-        "--current-only",
-        action="store_true",
-        help="只测当前激活的供应商（最窄；与 --failover-only 同时设时本项优先）",
-    )
-    p_lm.add_argument(
-        "--provider",
-        default=None,
-        help="按供应商名过滤（支持单个名、逗号分隔多个名或子串）",
-    )
+    _add_provider_filters(p_lm)
     p_lm.add_argument("--exact-provider", help="仅查询名称完全匹配的供应商")
     p_lm.add_argument(
         "--configured-only", action="store_true", help="仅列本地配置，不请求供应商"
     )
-    p_lm.add_argument(
-        "--select",
-        action="store_true",
-        help="交互式选择供应商（↑↓ 移动、空格多选、回车确认；非 TTY 自动忽略）",
-    )
+    _add_selector(p_lm)
     p_lm.add_argument(
         "--probe",
         action="store_true",
@@ -1819,33 +1791,19 @@ def _build_parser():
         action="store_true",
         help="以 JSON 输出模型目录（含 --probe 探测结果）",
     )
-    p_lm.add_argument(
-        "--probe-max-tokens",
-        type=int,
-        default=PROBE_MAX_TOKENS,
-        help=f"探测请求 max_tokens 预算（默认 {PROBE_MAX_TOKENS}，自然值；这是上限非实际消耗）",
-    )
-    p_lm.add_argument(
-        "--probe-enable-thinking",
-        action="store_true",
-        help="允许探测请求走 thinking 模式（默认禁用，避免 DeepSeek 等 thinking 模型耗光 max_tokens）",
-    )
+    _add_probe_budget(p_lm)
     _add_standalone_endpoint_args(p_lm, include_model=True)
 
     # inspect：单一模型深度检测
     p_inspect = sub.add_parser(
-        "inspect", parents=[common], help="对单一 (provider, model) 三元组进行深度诊断"
+        "inspect", parents=[common], help="诊断指定模型的响应和协议支持情况"
     )
     p_inspect.add_argument(
         "--provider",
         default=None,
         help="供应商名称（与配置中一致）；--compare / --base-url 时可选",
     )
-    p_inspect.add_argument(
-        "--select",
-        action="store_true",
-        help="交互式选择供应商（↑↓ 移动、空格多选、回车确认；非 TTY 自动忽略）",
-    )
+    _add_selector(p_inspect)
     p_inspect.add_argument(
         "--model",
         default=None,
@@ -1868,12 +1826,7 @@ def _build_parser():
         help="模型来源：configured(配置)、"
         "listed(供应商 /v1/models 声明)、manual(强制) (默认: configured)",
     )
-    p_inspect.add_argument(
-        "--type",
-        default="claude",
-        choices=["claude", "codex", "openclaw", "all"],
-        help="限定供应商类型 (默认: claude)",
-    )
+    _add_provider_type(p_inspect)
     p_inspect.add_argument(
         "--keep-suffix",
         action="store_true",
@@ -1920,7 +1873,7 @@ def _build_parser():
         default=None,
         choices=["human", "json", "card"],
         dest="output_format",
-        help="输出格式：human / json / card（脱敏 Markdown 战报卡；显式 --format 优先于 --human）",
+        help="输出格式：human / json / card（脱敏 Markdown 摘要；显式 --format 优先于 --human）",
     )
     p_inspect.add_argument(
         "--compare",
@@ -1948,40 +1901,14 @@ def _build_parser():
         default=1,
         help="rate_limit(429) 时重试次数（默认 1）",
     )
-    p_inspect.add_argument(
-        "--with-history", action="store_true", help="报告中附加该供应商近 24h 日志摘要"
-    )
-    p_inspect.add_argument(
-        "--history-since", default="24h", help="--with-history 时间窗口（默认 24h）"
-    )
-    p_inspect.add_argument(
-        "--archive",
-        default=None,
-        help="探测历史归档路径（默认 ~/.cc-pulse/probe_history.jsonl）",
-    )
-    p_inspect.add_argument(
-        "--retry",
-        type=int,
-        default=0,
-        help="网络层错误重试次数（默认 0 不重试，仅对 URLError/TimeoutError/OSError 生效）",
-    )
-    p_inspect.add_argument(
-        "--probe-max-tokens",
-        type=int,
-        default=PROBE_MAX_TOKENS,
-        help=f"探测请求 max_tokens 预算（默认 {PROBE_MAX_TOKENS}，自然值；这是上限非实际消耗）",
-    )
-    p_inspect.add_argument(
-        "--probe-enable-thinking",
-        action="store_true",
-        help="允许探测请求走 thinking 模式（默认禁用，避免 DeepSeek 等 thinking 模型耗光 max_tokens）",
-    )
+    _add_history_and_retry(p_inspect)
+    _add_probe_budget(p_inspect)
     _add_standalone_endpoint_args(p_inspect, include_model=False)
 
     p_env = sub.add_parser(
         "env-check",
         parents=[common],
-        help="检测环境变量是否覆盖本地/cc-switch 所选供应商（零 Key 零 DB 可运行）",
+        help="检查环境变量是否覆盖本地配置（不发送请求）",
     )
     p_env.add_argument("--json", action="store_true", help="JSON 输出")
 
@@ -2046,9 +1973,7 @@ def _resolve_manual_endpoint_provider(args, say) -> Provider | None:
         "openai_responses": Protocol.OPENAI_RESPONSES,
     }
     proto = proto_map.get(proto_arg, Protocol.UNKNOWN)
-    if proto == Protocol.OPENAI_CHAT_COMPLETIONS and app_type == "claude":
-        pass
-    elif proto == Protocol.OPENAI_RESPONSES and app_type == "claude":
+    if proto == Protocol.OPENAI_RESPONSES and app_type == "claude":
         app_type = "codex"
     model = (getattr(args, "model", None) or "").strip()
     if not model:
@@ -2166,7 +2091,6 @@ def _main_with_args(args) -> int:
     db_exists = Path(args.db).exists()
     explicit_db = str(args.db) != str(DB_PATH)
 
-    # env-check：零 Key 零 DB 即可运行（有 DB 读 DB，无 DB 自动读原生配置）
     if args.command == "env-check":
         env_providers = []
         if not no_db and db_exists:

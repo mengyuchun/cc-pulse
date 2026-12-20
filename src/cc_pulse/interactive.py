@@ -53,7 +53,7 @@ def _wizard_single_check(
     secret_fn: Callable[[str], str],
     print_fn: Callable[[str], None],
 ) -> int:
-    print_fn("\n--- 单端点快速测活 ---")
+    print_fn("\n检查单个端点")
     base_url = _prompt_line(
         "  中转站 Base URL（如 https://relay.example.com）: ", input_fn
     )
@@ -80,7 +80,7 @@ def _wizard_single_inspect(
     secret_fn: Callable[[str], str],
     print_fn: Callable[[str], None],
 ) -> int:
-    print_fn("\n--- 单模型深度诊断（防掺水 / 云后端归因 / 能力检测）---")
+    print_fn("\n诊断单个模型")
     base_url = _prompt_line(
         "  中转站 Base URL（如 https://relay.example.com）: ", input_fn
     )
@@ -99,11 +99,11 @@ def _wizard_single_inspect(
         or default_model
     )
     fmt_raw = _prompt_line(
-        "  输出格式：1=脱敏战报卡(默认)  2=完整可读报告 [1-2]: ", input_fn
+        "  输出格式：1=脱敏摘要（默认）  2=完整报告 [1-2]: ", input_fn
     )
     fmt = "human" if fmt_raw == "2" else "card"
     auth_full = _prompt_line(
-        "  是否追加缓存回放深度探针（多 2 次请求）？[y/N]: ", input_fn
+        "  检查缓存回放（最多增加 2 次请求）？[y/N]: ", input_fn
     ).lower() in ("y", "yes")
     argv = [
         "inspect",
@@ -136,17 +136,14 @@ def run_interactive_menu(
     """交互式主菜单：面向双击 .exe 或无参数运行的用户，避免直接开测后闪退。"""
     while True:
         print_fn("")
-        print_fn("=" * 60)
-        print_fn(f"  CC-Pulse v{__version__} · 中转站可用性与真伪诊断")
-        print_fn("=" * 60)
-        print_fn("  [1] 环境变量冲突排查（零 Key，推荐第一步）")
-        print_fn("  [2] 单端点快速测活（输入中转站 URL + API Key）")
-        print_fn("  [3] 单模型深度诊断 + 生成脱敏战报卡（inspect）")
+        print_fn(f"  CC-Pulse v{__version__}  接口与模型诊断")
+        print_fn("  [1] 检查环境变量冲突（不发送请求）")
+        print_fn("  [2] 检查单个端点（URL 和 API Key）")
+        print_fn("  [3] 诊断单个模型（脱敏摘要或完整报告）")
         print_fn("  [4] 检测本机已有配置（Claude Code / Codex / cc-switch）")
         print_fn("  [5] 查看本地探测历史趋势（trend）")
         print_fn("  [6] 查看命令行参数帮助（--help）")
         print_fn("  [0] 退出")
-        print_fn("-" * 60)
         try:
             choice = _prompt_line("请输入选项编号 [0-6]: ", input_fn)
         except (EOFError, KeyboardInterrupt):

@@ -1,118 +1,58 @@
-<div align="center">
-
 # CC-Pulse
 
-**Zero-dependency CLI health check, capability diagnostics, and authenticity sentinel for Claude Code & coding-agent LLM relays**
+[![CI](https://github.com/mengyuchun/cc-pulse/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mengyuchun/cc-pulse/actions/workflows/ci.yml)
 
-Don't trust HTTP 200. Verify that your API key actually answers, isn't silently downgraded, and isn't overridden by stale env vars.
+[中文](README.md) · [CLI reference (Chinese)](docs/cli-reference.md) · [MIT](LICENSE)
 
-[中文](README.md) · English
+CC-Pulse checks whether a model can answer a random arithmetic question, not just whether the endpoint returns HTTP 200. It also detects environment overrides, measures streaming latency and compares providers.
 
-[![Python](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
-[![Dependencies](https://img.shields.io/badge/stdlib%20only-green.svg)](#)
-[![Tests](https://img.shields.io/badge/tests-616%20pass-brightgreen.svg)](#tests)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+## Quick start
 
-</div>
+Download the Windows, macOS or Linux binary from [GitHub Releases](https://github.com/mengyuchun/cc-pulse/releases). Run it in a terminal without arguments to open the menu. Key input is hidden. On Windows you can also double-click the `.exe`.
 
----
+With Python 3.10+, run `python cc-pulse.pyz` or install from the source directory with `python -m pip install .`. CC-Pulse uses only the standard library. The examples use the installed command. From a checkout, you can substitute `uvx --from . cc-pulse`.
 
-## Why CC-Pulse
+Check local settings first. `--no-db` skips the cc-switch database. This check sends no network requests.
 
-- 🔇 **HTTP 200 ≠ usable**: relays return 200 with error JSON, empty text, or silently route to cheaper models
-- 🕵️ **Silent env overrides**: shell variables (`ANTHROPIC_BASE_URL`, etc.) override your IDE/CLI config
-- 🧠 **Thinking & tool traps**: thinking models burn short budgets with empty output, or fake `tool_use` in plain text
-- ☁️ **Opaque backend routing**: AWS Bedrock or Google Vertex proxied as direct Official API, or cross-protocol spoofing
-
----
-
-## 10-Second Quick Start (No `git clone`, No `cc-switch.db` Required)
-
-> **No Python installed? Double-click ready:** Download a standalone single-file binary from [GitHub Releases](https://github.com/mengyuchun/cc-pulse/releases) (`cc-pulse-windows-x64.exe`, `cc-pulse-macos-arm64`, `cc-pulse-linux-x64`, or cross-platform `cc-pulse.pyz`). Running it with **no arguments (or double-clicking `.exe`)** opens an interactive guided menu with masked API-key input; passing CLI subcommands runs headless automation.
-
-### Step 1: Zero-Key Environment Check (Sends Zero HTTP Requests)
 ```bash
-uvx cc-pulse env-check --no-db
+cc-pulse env-check --no-db
 ```
-Detects shell env vars overriding `~/.claude/settings.json`, `~/.codex/config.toml`, or `cc-switch.db`.
 
-### Step 2: Standalone Endpoint Check
+Check an endpoint and inspect a model. Replace the URL and model ID with your own. `MY_RELAY_KEY` is the name of an existing environment variable, not the key itself. Providers may charge for these requests.
+
 ```bash
-export MY_RELAY_KEY="sk-..."
-uvx cc-pulse check --base-url https://relay.example.com --api-key-env MY_RELAY_KEY
+cc-pulse check --base-url https://relay.example.com --api-key-env MY_RELAY_KEY
+cc-pulse inspect --base-url https://relay.example.com --api-key-env MY_RELAY_KEY   --model claude-sonnet-4-5 --format card
 ```
-Without `--base-url`, CC-Pulse auto-discovers `~/.cc-pulse/providers.toml`, `~/.claude/settings.json`, `~/.codex/config.toml`, or read-only `cc-switch.db` (`file:...?mode=ro`).
 
-### Step 3: Deep Model Inspection & Shareable Card
-```bash
-uvx cc-pulse inspect --base-url https://relay.example.com --api-key-env MY_RELAY_KEY \
-  --model claude-sonnet-4-5 --format card
-```
-Outputs a ≤25-line sanitized Markdown card (zero keys, zero full URLs) covering:
-- **Text answer check / TTFT streaming / model routing consistency**
-- **Thinking suppression & native `tool_use` verification**
-- **Zero-request cloud backend origin** (`Official / AWS Bedrock / Google Vertex / Unknown`)
-- **P0/P1 authenticity checks** (cross-protocol spoofing, thinking signature presence, usage consistency)
+`--format card` produces a redacted Markdown summary. Protocol fields, token counts and the presence of a thinking signature can help diagnose unexpected responses. They do not prove model identity.
 
-> From source: `python src/cc_pulse/cli.py ...` or `pip install .`.
-
----
-
-## Core Commands & Claude Code Skill
+## Commands
 
 | Command | Purpose |
 |---|---|
-| `env-check` | Zero-key detection of env var overrides |
-| `check` | Multi-tier fallback + randomized arithmetic verification |
-| `inspect` | 8-dimension deep model probe + authenticity + `--format card` / `--compare` |
-| `list-models` | Fetch `/v1/models` catalog with optional `--probe` verification |
-| `trend` | Aggregate latency/success trends from `~/.cc-pulse/probe_history.jsonl` |
+| `env-check` | Compare environment variables with local settings |
+| `check` | Test providers with fallback across configured model tiers |
+| `inspect` | Check text, streaming, reasoning and tool calls. Use `--compare` to compare results. |
+| `list-models` | List models and optionally test each with `--probe` |
+| `trend` | Summarize success rates and latency from `~/.cc-pulse/probe_history.jsonl` |
 
-- **Agent-Native Skill**: Load [skills/cc-pulse/SKILL.md](skills/cc-pulse/SKILL.md) to run `cc-pulse` directly inside Claude Code.
-- **Full CLI flags, TOML config, archive schema & personal helper scripts**: see [docs/cli-reference.md](docs/cli-reference.md).
-
----
-
-## Security & Read-Only Guarantees
-
-- Never writes to `~/.cc-switch/cc-switch.db` (strict `?mode=ro`)
-- Standalone mode reads only env var names (`--api-key-env`) so secrets never enter shell history
-- Disables automatic HTTP `3xx` redirects to prevent `x-api-key` / `Authorization` leakage via `302 Location`
-- Sanitizes secrets and control characters across logs, errors, and `--format card`
-
----
+Without an explicit endpoint, CC-Pulse opens `cc-switch.db` read-only. If the default database is absent or you pass `--no-db`, it reads `~/.cc-pulse/providers.toml`, Claude Code and Codex settings. When looking up providers, `check` exits with code 2 if the specified `--db` path does not exist. It does not follow HTTP redirects to avoid forwarding credentials. Logs and error summaries are redacted.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | All checks passed (`check` all healthy without alert / `inspect` healthy / `env-check` clean) |
-| 1 | Partial failure or alert threshold breached (`check` partial fail or below `--alert-threshold` / `inspect` partial fail) |
-| 2 | Environment or argument error (missing config or explicit `--db`, missing args, or `env-check` conflict) |
-| 3 | All targets failed (`check` or batch/`--compare` `inspect` had 0 passing targets) |
-
----
+| 0 | Checks passed or were not needed |
+| 1 | Partial failure, incorrect answer or result below `--alert-threshold` |
+| 2 | Configuration or argument error, or an `env-check` conflict |
+| 3 | All `check` or `inspect` targets failed |
 
 ## Tests
 
-Pure-stdlib unit + local mock HTTP server end-to-end tests (zero real provider calls). Currently **564 Python tests + 52 PS1 tests**:
-
-| Test file | Scope | Cases |
-|---|---|---|
-| `tests/test_ccpulse_full.py` | Core unit + E2E suite (Mock SSE / protocols) | 368 |
-| `tests/test_archive_trend.py` | Probe archive & trend aggregation | 63 |
-| `tests/test_authenticity.py` | P0 cross-pack & thinking signature checks | 20 |
-| `tests/test_usage_consistency.py` | P1 usage & response validation | 29 |
-| `tests/test_cache_replay.py` | P2-A high-entropy cache replay probe | 11 |
-| `tests/test_p0_protocol_fix.py` | P0 protocol inference regression | 15 |
-| `tests/test_env_check.py` | Environment override detection | 15 |
-| `tests/test_tui.py` | Cross-platform TUI selector | 14 |
-| `tests/test_p0_p1_fixes.py` | Network safeguards, standalone mode, menu, card and concurrent archives | 29 |
-| `tests/test_ps1_launcher.py` | Windows PS1 launcher E2E | 52 |
-| `tests/test_docs_consistency.py` | Docs-to-code consistency guard | — |
-
 ```bash
-just test-all   # Run all Python + PS1 suites
-just lint       # ruff check + ruff format --check
-just lint-docs  # Docs consistency guard
+just test-all
+just lint
+just lint-docs
+just lint-docs-counts
 ```

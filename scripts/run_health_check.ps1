@@ -270,7 +270,7 @@ $script:AdvVision = $false        # inspect 是否附带 vision
 $script:AdvStealth = $false       # check 隐身模式：降并发 + 请求间随机延迟
 $script:AdvType = "claude"        # check 默认供应商类型：claude/codex/openclaw/all
 $script:AdvScope = "failover"     # check 默认范围：failover(队列+当前) / all(全部)
-# inspect 保真鉴别 P2 探针（默认关，烧请求时显式开）
+# 可选检查会额外发送请求，默认关闭
 $script:AdvAuthFull = $false             # 一键入口临时启用 --auth-full
 $script:AdvAuthCacheReplay = $false      # --include cache-replay（2 次额外请求）
 
@@ -340,7 +340,7 @@ function Apply-AdvancedArgs {
                 $CmdArgs.Add("text,streaming,model-consistency,protocol,error-classification,metadata,thinking,tools,vision")
             }
         }
-        # 保真鉴别 P2 探针：追加到已有 --include（默认全关，烧请求时显式开）
+        # 将选中的检查项追加到 --include
         $authExtras = @()
         if ($script:AdvAuthCacheReplay) { $authExtras += "cache-replay" }
         if ($authExtras.Count -gt 0) {
