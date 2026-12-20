@@ -30,14 +30,14 @@ jobs:
           import subprocess, sys
           suites = [
               'tests/test_ccpulse_full.py',
-              'tests/test_p0_protocol_fix.py',
+              'tests/test_protocol_and_streaming.py',
               'tests/test_env_check.py',
               'tests/test_archive_trend.py',
               'tests/test_tui.py',
               'tests/test_authenticity.py',
               'tests/test_usage_consistency.py',
               'tests/test_cache_replay.py',
-              'tests/test_p0_p1_fixes.py',
+              'tests/test_cli_and_network.py',
               'tests/test_docs_consistency.py',
           ]
           for s in suites:

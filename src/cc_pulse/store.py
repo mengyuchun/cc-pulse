@@ -1,7 +1,4 @@
-"""CC-Pulse 仓储层：只读 cc-switch SQLite + 日志/统计聚合。
-
-从 check_ccswitch_health.py 拆出；集中 schema 耦合点。
-"""
+"""读取供应商配置和 cc-switch 日志，汇总请求统计。"""
 
 from __future__ import annotations
 
@@ -72,7 +69,6 @@ def _provider_api_keys(db_path: str, id_map: dict) -> tuple[str, ...]:
     return tuple(dict.fromkeys(keys))
 
 
-# --- from check_ccswitch_health.py:160-356 ---
 def load_providers(db_path: str, app_type: str) -> list:
     """只读连接 cc-switch.db，加载供应商"""
     conn = _open_ro(db_path)
@@ -306,7 +302,6 @@ def parse_provider(
     return out
 
 
-# --- from check_ccswitch_health.py:1578-1934 ---
 def load_provider_id_map(db_path: str) -> dict:
     """provider_id(uuid) -> name；只读。"""
     conn = _open_ro(db_path)

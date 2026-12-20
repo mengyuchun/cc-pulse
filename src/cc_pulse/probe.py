@@ -1,7 +1,4 @@
-"""CC-Pulse 探测层：probe/stream/metadata/tools/vision 与协议构造。
-
-从 check_ccswitch_health.py 拆出；依赖 ccpulse_net + ccpulse_output。
-"""
+"""构造多协议请求并解析模型探测结果。"""
 
 from __future__ import annotations
 
@@ -46,7 +43,6 @@ _CLAUDE_CLI_VERSION_CACHE: str | None = None
 _CLAUDE_VERSION_LOCK = threading.Lock()
 
 
-# --- from check_ccswitch_health.py:93-327 ---
 def _detect_claude_cli_version() -> str:
     """读取本机 `claude --version`，让 User-Agent 跟随真实版本。
 
@@ -385,7 +381,6 @@ class Provider:
     _opencode_session_id: str | None = field(default=None, repr=False, compare=False)
 
 
-# --- from check_ccswitch_health.py:526-2196 ---
 def build_auth_headers(p: Provider) -> dict:
     """按 auth_mode 只发一个认证头（和真实 Claude Code 一致）"""
     if p.auth_mode == "apikey":
@@ -685,7 +680,7 @@ def _response_has_thinking_signal(resp_body: str) -> bool:
     return False
 
 
-# ── 模型保真鉴别 P0：换芯字段检测 + thinking 签名提取 ────────────────
+# 跨协议字段与 thinking 签名
 
 # Anthropic 响应里本不该出现的 OpenAI 专属字段（出现=中转套壳穿帮）
 _OPENAI_ONLY_FIELDS = ("system_fingerprint", "prompt_tokens", "completion_tokens")
@@ -1994,7 +1989,7 @@ def probe_model_metadata(
     }
 
 
-# ── 上下文窗口冒烟探测 ──
+# 上下文窗口探测
 
 
 def _build_context_filler(target_chars: int) -> str:
@@ -2480,7 +2475,6 @@ def _probe_one_model(p, model_id, args):
     return {"model": model_id, "text": text_result}
 
 
-# --- from check_ccswitch_health.py:2652-2947 ---
 def rebuild_provider_for_inspect(p: Provider, model_id: str) -> Provider:
     """用指定 model_id 构造单档位 default 的 Provider，用于 inspect。"""
     return Provider(
@@ -2504,7 +2498,7 @@ def rebuild_provider_for_inspect(p: Provider, model_id: str) -> Provider:
 def detect_protocol(p: Provider) -> dict:
     """根据 base_url 和 app_type 推断协议路径；不发送网络请求。"""
     # 协议推断：先检查 base_url 显式后缀，其次检查 protocol 字段（已由解析时赋值），
-    # 最后回退到 app_type 默认。修复 P0 �议误判（如 L站0730）。
+    # 未指定协议时按应用类型回退。
     base = p.base_url.rstrip("/")
     if p.protocol != Protocol.UNKNOWN:
         proto_map = {
@@ -2780,7 +2774,6 @@ _INSPECT_DEFAULT_INCLUDE = (
 _COMPARE_DEFAULT_INCLUDE = "text,streaming"
 
 
-# --- from check_ccswitch_health.py:3355-3474 ---
 def _is_rate_limited(result) -> bool:
     """判断探测结果是否因 429/rate_limit 失败。"""
     if not result or not isinstance(result, dict):
@@ -2919,7 +2912,7 @@ def _inspect_one_model(
         "has_valid_signature": _has_valid_thinking_signature(sigs),
         "blocks": sigs,
     }
-    # P1: usage 自洽静态校验（复用 text_raw 的 usage + answer，零新请求）
+    # 复用文本探测结果检查用量。
     raw = text_raw or {}
     usage_consistency = _check_usage_consistency(
         raw.get("usage"),
@@ -2928,7 +2921,7 @@ def _inspect_one_model(
         has_reasoning_signal=bool(raw.get("has_thinking_signal")),
         protocol=resolved,
     )
-    # P2-A: 缓存回放/钳温双发探测（可选 --include cache-replay；2 次新请求）
+    # 缓存回放检查最多增加两次请求。
     cache_replay = {
         "suspicious": False,
         "identical": None,

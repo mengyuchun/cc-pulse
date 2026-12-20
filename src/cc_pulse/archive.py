@@ -1,9 +1,4 @@
-"""探测历史本地归档 + 趋势聚合（trend 子命令）。
-
-check/inspect 每次探测后追加一行 JSONL 到本地归档（默认 ~/.cc-pulse/probe_history.jsonl）；
-trend 读取归档，按供应商（可选按模型）聚合成功率/延迟分位/错误分类/按天趋势。
-纯标准库，只写 CC-Pulse 自己的归档，绝不碰 cc-switch 的库。
-"""
+"""将探测结果写入本地 JSONL，并按供应商和日期统计成功率与延迟。"""
 
 import json
 import os

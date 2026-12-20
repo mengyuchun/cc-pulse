@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""独立个人辅助脚本：只读 cc-switch 代理请求日志（history / stats / routing）。
-
-从主 CLI（check_ccswitch_health.py）迁出，使 cc-pulse 聚焦主动探活与模型诊断，
-同时保留维护者本机基于 cc-switch.db 的日志排查能力。
-"""
+"""只读查询 cc-switch 请求日志：history、stats 和 routing。"""
 
 import argparse
 import json

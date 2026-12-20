@@ -66,4 +66,4 @@ coverage.xml
 # Local data dumps / scratch tests
 outputs/
 results/
-Test/
+[Tt]est/

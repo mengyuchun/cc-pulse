@@ -1,4 +1,4 @@
-"""P0 止血修复 & P1 无门槛独立模式回归测试（纯标准库 unittest）。"""
+"""命令行、独立配置与网络边界回归测试。"""
 
 import contextlib
 import http.server
@@ -33,7 +33,7 @@ SCRIPT = os.path.join(_SRC, "cc_pulse", "cli.py")
 
 
 class HelpSubcommandsTest(unittest.TestCase):
-    """P0-1: 全部注册子命令 --help 正常退出，无 argparse % 格式崩溃。"""
+    """全部注册子命令 --help 正常退出，无 argparse % 格式崩溃。"""
 
     def test_all_subcommands_help_exit_zero(self):
         for cmd in (None, "check", "list-models", "inspect", "env-check", "trend"):
@@ -103,7 +103,7 @@ class HelpSubcommandsTest(unittest.TestCase):
 
 
 class RedirectAndStreamSafetyTest(unittest.TestCase):
-    """P0-7: HTTP 3xx 不跟随重定向（防 API Key 泄露）、异常脱敏、闭套接字 SSE 保护。"""
+    """HTTP 3xx 不跟随重定向（防 API Key 泄露）、异常脱敏、闭套接字 SSE 保护。"""
 
     def test_tls_context_scope_keeps_verification_modes_separate(self):
         with unittest.mock.patch.object(
@@ -233,7 +233,7 @@ class RedirectAndStreamSafetyTest(unittest.TestCase):
 
 
 class InspectDedupAndContextGuardTest(unittest.TestCase):
-    """P0-2 & P0-3 & P1-3: 单模型 inspect 协议透传、不隐式触发 context、云归因与分享卡片。"""
+    """单模型 inspect 协议透传、不隐式触发 context、云归因与分享卡片。"""
 
     def test_single_inspect_forwards_protocol_and_skips_implicit_context(self):
         class OpenAIChatWithHeadersHandler(http.server.BaseHTTPRequestHandler):
@@ -387,7 +387,7 @@ class InspectDedupAndContextGuardTest(unittest.TestCase):
 
 
 class StandaloneAndArchiveTempTest(unittest.TestCase):
-    """P0-6 & P1-2: /tmp 归档、短密钥掩码、无 DB env-check 与动态题库。"""
+    """/tmp 归档、短密钥掩码、无 DB env-check 与动态题库。"""
 
     def test_archive_path_allows_tempdir(self):
         p = Path(tempfile.gettempdir()) / "ccpulse_test_hist.jsonl"
@@ -756,6 +756,38 @@ class ArgvInjectionTest(unittest.TestCase):
     def setUp(self):
         self.parser, *_ = ccpulse_cli._build_parser()
         self.opts = ccpulse_cli._collect_value_opts(self.parser)
+
+    def test_shared_probe_options(self):
+        for command in ("check", "list-models", "inspect"):
+            with self.subTest(command=command):
+                args = self.parser.parse_args(
+                    [
+                        "--timeout",
+                        "8",
+                        command,
+                        "--type",
+                        "codex",
+                        "--select",
+                        "--probe-max-tokens",
+                        "32",
+                        "--probe-enable-thinking",
+                    ]
+                )
+                self.assertEqual(
+                    (args.timeout, args.type, args.probe_max_tokens), (8, "codex", 32)
+                )
+                self.assertTrue(args.select and args.probe_enable_thinking)
+
+    def test_history_options_and_model_source_defaults(self):
+        for command in ("check", "inspect"):
+            args = self.parser.parse_args([command, "--with-history", "--retry", "2"])
+            self.assertTrue(args.with_history)
+            self.assertEqual((args.history_since, args.retry), ("24h", 2))
+        self.assertEqual(self.parser.parse_args(["inspect"]).source, "configured")
+        models = self.parser.parse_args(["list-models", "--probe"])
+        self.assertTrue(models.probe)
+        self.assertEqual(models.source, "listed")
+        self.assertFalse(hasattr(models, "with_history"))
 
     def test_type_option_before_implicit_check(self):
         argv = ccpulse_cli._inject_default_command(

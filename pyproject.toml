@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cc-pulse"
 version = "0.2.0"
-description = "Zero-dependency CLI health check, capability diagnostics, and authenticity guard for Claude Code / coding-agent LLM relays."
+description = "Check API availability, model responses and local configuration for Claude Code and Codex."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
