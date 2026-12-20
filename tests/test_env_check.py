@@ -4,7 +4,9 @@ import io
 import json
 import os
 import sys
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -213,6 +215,21 @@ test(
     and len(rep["findings"]) == 1,
     f"rc={rc} rep={rep}",
 )
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    codex = home / ".codex"
+    codex.mkdir()
+    (codex / "config.toml").write_text("# defaults", encoding="utf-8")
+    (codex / "auth.json").write_text('{"OPENAI_API_KEY":"test"}', encoding="utf-8")
+    findings = mod.env_check_findings(
+        mod.load_standalone_env_providers(home), {"OPENAI_API_KEY": "other"}
+    )
+    test(
+        "空 Codex 配置仍核对 auth.json",
+        any(f["tool"] == "codex" and f["severity"] == "conflict" for f in findings),
+    )
 
 
 # ============ 汇总 ============

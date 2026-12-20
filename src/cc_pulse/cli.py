@@ -27,6 +27,7 @@ import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -58,6 +59,7 @@ from cc_pulse.net import (  # noqa: F401
     _sanitize_display,
     _sanitize_raw_body,
     _sse_event_to_dict,
+    _ssl_contexts,
     classify_error,
     create_ssl_context,
     open_url_no_redirect,
@@ -152,6 +154,8 @@ from cc_pulse.store import (  # noqa: F401
     load_providers,
     load_standalone_providers,
     parse_provider,
+    query_stats,
+    select_provider_history,
     summarize_provider_history,
 )
 
@@ -178,22 +182,65 @@ def run_list_models(args, providers, say) -> int:
         scope = "全部"
     args_type = getattr(args, "type", "claude")
     source_label = getattr(args, "_config_source_label", None) or args.db
+    if getattr(args, "configured_only", False):
+        if getattr(args, "probe", False):
+            say("--configured-only 与 --probe 不能同时使用")
+            return 2
+        rows = [
+            {
+                "name": p.name,
+                "configured_models": [
+                    {"tier": t.tier, "model": t.model} for t in p.tiers
+                ],
+                "models": [],
+            }
+            for p in providers
+        ]
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "command": "list-models",
+                        "scope": scope,
+                        "type": args_type,
+                        "providers": rows,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                flush=True,
+            )
+        else:
+            for row in rows:
+                say(row["name"])
+                for model in row["configured_models"]:
+                    say(f"  {model['tier']}: {model['model']}")
+        return 0
     say(f"从 {source_label} 加载 {len(providers)} 个供应商 ({scope})")
     say(
         f"拉取模型列表: GET /v1/models  并发: {args.workers}  超时: {args.timeout}s (type={args_type})\n"
     )
     results = []
+    result_by_provider = {}
     _ua = getattr(args, "user_agent", None)
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
         futs = {
-            ex.submit(fetch_models, p, args.timeout, args.skip_tls_verify, _ua): p
+            ex.submit(
+                copy_context().run,
+                fetch_models,
+                p,
+                args.timeout,
+                args.skip_tls_verify,
+                _ua,
+            ): p
             for p in providers
         }
         for i, fut in enumerate(as_completed(futs), 1):
+            p = futs[fut]
             try:
                 r = fut.result()
             except Exception as exc:
-                p = futs[fut]
                 r = {
                     "name": getattr(p, "name", "?"),
                     "base_url": _sanitize_url_for_display(
@@ -209,6 +256,7 @@ def run_list_models(args, providers, say) -> int:
                     "models": [],
                 }
             results.append(r)
+            result_by_provider[id(p)] = r
             if r["status"] == 200:
                 say(
                     f"[{i:>2}/{len(providers)}] ✅ {r['name'][:24]:24} {len(r['models'])} 个模型"
@@ -236,12 +284,11 @@ def run_list_models(args, providers, say) -> int:
     probe_reports = []
     if getattr(args, "probe", False):
         source = getattr(args, "source", "listed")
-        result_by_name = {r["name"]: r for r in results}
         say(f"\n{'=' * 60}")
         say(f"探测模式: 轻量(text)  来源: {source}")
         say(f"{'=' * 60}")
         for p in providers:
-            fr = result_by_name.get(p.name, {"status": 0, "models": []})
+            fr = result_by_provider[id(p)]
             model_ids = _collect_models_for_probe(p, fr, source)
             if not model_ids:
                 say(f"\n■ {p.name}: 无可探测模型（source={source}）")
@@ -249,7 +296,7 @@ def run_list_models(args, providers, say) -> int:
             say(f"\n■ {p.name}  待探测 {len(model_ids)} 个模型")
             model_reports = []
             for j, mid in enumerate(model_ids, 1):
-                rep = _probe_one_model(p, mid, args, False)
+                rep = _probe_one_model(p, mid, args)
                 model_reports.append(rep)
                 tr = rep["text"]
                 badge = (
@@ -274,13 +321,10 @@ def run_list_models(args, providers, say) -> int:
 
     if getattr(args, "json", False):
         # 给每个 provider 附配置档位（带档位名），供启动器标注「[haiku 档位]」
-        by_name = {p.name: p for p in providers}
-        for r in results:
-            r["configured_models"] = (
-                [{"tier": t.tier, "model": t.model} for t in by_name[r["name"]].tiers]
-                if r["name"] in by_name
-                else []
-            )
+        for p in providers:
+            result_by_provider[id(p)]["configured_models"] = [
+                {"tier": t.tier, "model": t.model} for t in p.tiers
+            ]
         report = {
             "schema_version": 1,
             "command": "list-models",
@@ -305,10 +349,11 @@ def _archive_check_results(args, providers, results) -> None:
     失败不阻断探测：IO 或数据异常全部吞掉。
     """
     try:
-        from cc_pulse.archive import append_record, archive_path, trim_archive
+        from cc_pulse.archive import append_records, archive_path
 
         path = archive_path(getattr(args, "archive", None))
         now = int(time.time())
+        records = []
         for r in results:
             ok = r.get("overall_ok")
             bt = r.get("best_tier")
@@ -327,11 +372,42 @@ def _archive_check_results(args, providers, results) -> None:
                 # ttft 字段有意省略：check 路径不跑流式探测，添 null 字段误导
                 "error_category": (attempt or {}).get("error_category"),
             }
-            append_record(path, record)
-        # 归档轮转：超 5MB 且 >10000 条时保留最新
-        trim_archive(path)
+            records.append(record)
+        append_records(path, records, rotate=True)
     except Exception as e:
         sys.stderr.write(f"警告: check 结果归档失败: {e}\n")
+
+
+def _archive_inspect_results(args, reports) -> None:
+    try:
+        from cc_pulse.archive import append_records, archive_path
+
+        records = []
+        now = int(time.time())
+        for report in reports:
+            if report.get("command") != "inspect":
+                continue
+            text = report.get("text") or {}
+            stream = report.get("streaming") or {}
+            verdict = report["summary"]["verdict"]
+            records.append(
+                {
+                    "ts": now,
+                    "command": "inspect",
+                    "provider": report["provider"],
+                    "model": report["model"],
+                    "status": "ok" if verdict in ("healthy", "skipped") else "fail",
+                    "latency": text.get("elapsed_seconds"),
+                    "ttft": stream.get("ttft_seconds"),
+                    "error_category": text.get("error_category"),
+                }
+            )
+        if records:
+            append_records(
+                archive_path(getattr(args, "archive", None)), records, rotate=True
+            )
+    except Exception as e:
+        sys.stderr.write(f"警告: inspect 结果归档失败: {e}\n")
 
 
 def run_health_check(args, providers, say) -> int:
@@ -359,7 +435,7 @@ def run_health_check(args, providers, say) -> int:
     say("进度: 每档完成立即显示，供应商完成显示汇总\n")
 
     results = []
-    health_started = time.time()
+    health_started = time.perf_counter()
     _notes_map = {
         p.name: (p.notes or "").strip() for p in providers
     }  # 供应商名→运营备注
@@ -388,6 +464,14 @@ def run_health_check(args, providers, say) -> int:
             )
 
     output_stream = _output_stream.get()
+    history_since = getattr(args, "history_since", "24h") or "24h"
+    with_history = (
+        getattr(args, "with_history", False)
+        and not getattr(args, "no_db", False)
+        and Path(args.db).exists()
+    )
+    history_stats = None
+    history_error = None
 
     def _probe_in_parent_context(p: Provider) -> dict:
         # ThreadPoolExecutor 不会自动复制上下文（只有 ProcessPoolExecutor 会），
@@ -410,7 +494,10 @@ def run_health_check(args, providers, say) -> int:
             _output_stream.reset(token)
 
     with ThreadPoolExecutor(max_workers=_workers) as ex:
-        futs = {ex.submit(_probe_in_parent_context, p): p for p in providers}
+        futs = {
+            ex.submit(copy_context().run, _probe_in_parent_context, p): p
+            for p in providers
+        }
         for i, fut in enumerate(as_completed(futs), 1):
             try:
                 r = fut.result()
@@ -456,21 +543,25 @@ def run_health_check(args, providers, say) -> int:
                 say(
                     f"[{i:>2}/{len(providers)}] {icon} {r['name'][:24]:24} {fails}{_sfx}"
                 )
-            if (
-                getattr(args, "with_history", False)
-                and not getattr(args, "no_db", False)
-                and Path(args.db).exists()
-            ):
-                try:
+            if with_history:
+                if history_stats is None and history_error is None:
+                    try:
+                        history_stats = query_stats(
+                            args.db, since_ts=_history_cutoff(history_since)
+                        )
+                    except Exception as exc:
+                        history_error = (
+                            f"  history: 读取失败 ({type(exc).__name__}: {exc})"
+                        )
+                if history_error is not None:
+                    say(history_error)
+                else:
                     say(
-                        format_history_sidebar(
-                            args.db,
-                            r["name"],
-                            since=getattr(args, "history_since", "24h") or "24h",
+                        _format_history_summary(
+                            select_provider_history(history_stats, r["name"]),
+                            history_since,
                         )
                     )
-                except Exception as e:
-                    say(f"  history: 读取失败 ({type(e).__name__}: {e})")
     ok = [r for r in results if r["overall_ok"]]
     fail = [r for r in results if not r["overall_ok"]]
     ratio = len(ok) / len(results) if results else 0.0
@@ -561,7 +652,7 @@ def run_health_check(args, providers, say) -> int:
             "probe_pool_size": len(PROBE_PROMPTS),
             "stealth": _stealth,
             "tier_order": TIER_ORDER,
-            "elapsed_seconds": round(time.time() - health_started, 2),
+            "elapsed_seconds": round(time.perf_counter() - health_started, 2),
             "summary": summary_obj,
             "providers": results_sorted,
         }
@@ -818,6 +909,7 @@ def _run_inspect_compare(args, providers, say) -> int:
     else:
         print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
 
+    _archive_inspect_results(args, results)
     # 退出码：全 healthy → 0；部分 → 1；全失败 → 3
     ok = sum(1 for r in rows if r["verdict"] in ("healthy", "skipped"))
     if ok == len(rows):
@@ -948,8 +1040,6 @@ def run_inspect(args, providers, say) -> int:
         orig_provider=p,
     )
     verdict = (report.get("summary") or {}).get("verdict", "unavailable")
-    streaming_result = report.get("streaming") or {}
-    text_result = report.get("text") or {}
 
     if (
         getattr(args, "with_history", False)
@@ -983,32 +1073,7 @@ def run_inspect(args, providers, say) -> int:
     else:
         print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
 
-    # 归档：inspect 结果追加一行（供 trend 跨次聚合），失败不阻断
-    try:
-        from cc_pulse.archive import append_record, archive_path
-
-        lat = None
-        ttft = None
-        if streaming_result and streaming_result.get("ttft_seconds") is not None:
-            ttft = streaming_result["ttft_seconds"]
-        if text_result and text_result.get("elapsed_seconds") is not None:
-            lat = text_result.get("elapsed_seconds")
-        append_record(
-            archive_path(getattr(args, "archive", None)),
-            {
-                "ts": int(time.time()),
-                "command": "inspect",
-                "provider": inspect_p.name,
-                "model": model_id,
-                "status": "ok" if verdict in ("healthy", "skipped") else "fail",
-                "latency": lat,
-                "ttft": ttft,
-                "error_category": (text_result or {}).get("error_category"),
-            },
-        )
-    except Exception as e:
-        sys.stderr.write(f"警告: inspect 结果归档失败: {e}\n")
-
+    _archive_inspect_results(args, (report,))
     return 0 if verdict in ("healthy", "skipped") else 1
 
 
@@ -1144,6 +1209,7 @@ def _run_inspect_all(args, providers, say) -> int:
             v = (r.get("summary") or {}).get("verdict", "error")
             m = r.get("model", "?")
             say(f"{i:>3}  {m[:40]:<42}  {v}")
+    _archive_inspect_results(args, reports)
     # 退出码粒度：0 全成功 / 1 部分失败 / 3 全部失败（仅批量模式）
     if fail_count == 0:
         return 0
@@ -1450,11 +1516,20 @@ def format_inspect_card(r: dict) -> str:
 
 def format_history_sidebar(db_path: str, provider_name: str, since: str = "24h") -> str:
     """给 check/inspect 附带的一行历史摘要。"""
+    s = summarize_provider_history(
+        db_path, provider_name, since_ts=_history_cutoff(since)
+    )
+    return _format_history_summary(s, since)
+
+
+def _history_cutoff(since: str) -> int | None:
     try:
-        since_ts = parse_since(since)
+        return parse_since(since)
     except ValueError:
-        since_ts = parse_since("24h")
-    s = summarize_provider_history(db_path, provider_name, since_ts=since_ts)
+        return parse_since("24h")
+
+
+def _format_history_summary(s: dict | None, since: str) -> str:
     if not s:
         return f"  history({since}): 无记录"
     rate = f"{s['success_rate'] * 100:.0f}%"
@@ -1476,18 +1551,27 @@ SUBCOMMANDS = (
     "env-check",
     "trend",
 )
-# 主解析器上带值的全局选项：扫描子命令时要连它的值一起跳过，
-# 否则 `--db list-models` 这类会把选项的值误认成子命令。
-_GLOBAL_VALUE_OPTS = (
-    "--db",
-    "--timeout",
-    "--workers",
-    "--user-agent",
-    "--stainless-version",
-)
 
 
-def _inject_default_command(argv: list[str]) -> list[str]:
+def _collect_value_opts(parser) -> set[str]:
+    """从主解析器与全部子解析器收集带值选项（nargs != 0）。
+
+    扫描子命令时带值选项要连它的值一起跳过，否则 `--db list-models` 会把
+    选项值误认成子命令。直接从 parser 收集（而非硬编码列表）：子命令专属
+    带值选项（--type/--provider 等）前置时同样生效，`cc-pulse --type codex`
+    这类省略 check 的写法才能注入成功；新增选项也无需同步维护列表。
+    """
+    opts: set[str] = set()
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sub in action.choices.values():
+                opts |= _collect_value_opts(sub)
+        elif action.option_strings and action.nargs != 0:
+            opts.update(action.option_strings)
+    return opts
+
+
+def _inject_default_command(argv: list[str], value_opts: set[str]) -> list[str]:
     """无子命令时注入 check，兼容文档中的「可省略 check」用法。
 
     只看 argv[1] 不够：全局选项可以写在子命令前面，
@@ -1506,7 +1590,7 @@ def _inject_default_command(argv: list[str]) -> list[str]:
         tok = argv[i]
         if tok in SUBCOMMANDS or tok in ("-h", "--help"):
             return argv  # 子命令已存在，不注入
-        if tok in _GLOBAL_VALUE_OPTS:
+        if tok in value_opts:
             i += 2  # 跳过选项及其值
             continue
         if tok.startswith("-"):
@@ -1710,6 +1794,10 @@ def _build_parser():
         default=None,
         help="按供应商名过滤（支持单个名、逗号分隔多个名或子串）",
     )
+    p_lm.add_argument("--exact-provider", help="仅查询名称完全匹配的供应商")
+    p_lm.add_argument(
+        "--configured-only", action="store_true", help="仅列本地配置，不请求供应商"
+    )
     p_lm.add_argument(
         "--select",
         action="store_true",
@@ -1809,7 +1897,7 @@ def _build_parser():
         "--ttft-timeout",
         type=int,
         default=None,
-        help="流式探测首 token 超时（秒），默认使用 --timeout",
+        help="首个有效流式事件的等待预算（秒）",
     )
     p_inspect.add_argument(
         "--with-metadata",
@@ -1915,7 +2003,7 @@ def _build_parser():
     p_trend.add_argument(
         "--include-test",
         action="store_true",
-        help="包含测试数据供应商（Mock-Provider/Prov-A 等，默认排除）",
+        help="包含显式标记 is_test=true 的测试记录（默认排除）",
     )
     p_trend.add_argument("--json", action="store_true", help="JSON 输出")
 
@@ -2017,8 +2105,8 @@ def main(argv: list[str] | None = None):
 
         return run_interactive_menu(lambda sub_argv: main([raw_argv[0], *sub_argv]))
 
-    effective_argv = _inject_default_command(raw_argv)
     ap, *_ = _build_parser()
+    effective_argv = _inject_default_command(raw_argv, _collect_value_opts(ap))
     args = ap.parse_args(effective_argv[1:])
 
     if getattr(args, "quiet", False) and (_is_human_output(args)):
@@ -2037,9 +2125,11 @@ def main(argv: list[str] | None = None):
         else sys.stdout
     )
 
+    tls_token = _ssl_contexts.set({})
     try:
         return _main_with_args(args)
     finally:
+        _ssl_contexts.reset(tls_token)
         _output_stream.reset(output_token)
 
 
@@ -2174,6 +2264,8 @@ def _main_with_args(args) -> int:
             say(f"--provider '{prov_arg}': {before} → {len(providers)}（按名称过滤）")
 
     if args.command == "list-models":
+        if getattr(args, "exact_provider", None):
+            providers = [p for p in providers if p.name == args.exact_provider]
         if not providers:
             say("没有符合条件的供应商")
             return 2

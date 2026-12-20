@@ -1,8 +1,11 @@
 """P0 止血修复 & P1 无门槛独立模式回归测试（纯标准库 unittest）。"""
 
+import contextlib
 import http.server
+import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -10,6 +13,7 @@ import threading
 import unittest
 import unittest.mock
 from pathlib import Path
+from types import SimpleNamespace
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
@@ -53,9 +57,67 @@ class HelpSubcommandsTest(unittest.TestCase):
             )
             self.assertNotIn("ValueError", proc.stderr)
 
+    def test_list_models_local_and_same_name(self):
+        providers = [
+            SimpleNamespace(
+                name="same", tiers=[SimpleNamespace(tier="default", model=m)]
+            )
+            for m in ("anthropic-model", "openai-model")
+        ]
+        args = SimpleNamespace(
+            db="unused",
+            type="all",
+            workers=2,
+            timeout=1,
+            skip_tls_verify=False,
+            json=True,
+            configured_only=True,
+        )
+
+        def fetch(provider, *_):
+            return {
+                "name": provider.name,
+                "status": 200,
+                "base_url": "",
+                "models": [provider.tiers[0].model],
+            }
+
+        with unittest.mock.patch.object(
+            ccpulse_cli, "fetch_models", side_effect=fetch
+        ) as request:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(
+                    ccpulse_cli.run_list_models(args, providers, lambda *_: None), 0
+                )
+            request.assert_not_called()
+            self.assertEqual(len(json.loads(out.getvalue())["providers"]), 2)
+            args.configured_only = False
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(
+                    ccpulse_cli.run_list_models(args, providers, lambda *_: None), 0
+                )
+            for row in json.loads(out.getvalue())["providers"]:
+                self.assertEqual(row["models"], [row["configured_models"][0]["model"]])
+
 
 class RedirectAndStreamSafetyTest(unittest.TestCase):
     """P0-7: HTTP 3xx 不跟随重定向（防 API Key 泄露）、异常脱敏、闭套接字 SSE 保护。"""
+
+    def test_tls_context_scope_keeps_verification_modes_separate(self):
+        with unittest.mock.patch.object(
+            ccpulse_net, "_new_ssl_context", side_effect=lambda _: object()
+        ) as new:
+            token = ccpulse_net._ssl_contexts.set({})
+            try:
+                verified = ccpulse_net.create_ssl_context(False)
+                self.assertIs(verified, ccpulse_net.create_ssl_context(False))
+                self.assertIsNot(verified, ccpulse_net.create_ssl_context(True))
+                self.assertEqual(new.call_count, 2)
+            finally:
+                ccpulse_net._ssl_contexts.reset(token)
+            self.assertIsNot(verified, ccpulse_net.create_ssl_context(False))
 
     def test_302_redirect_does_not_leak_auth_headers(self):
         sink_hits = []
@@ -76,7 +138,7 @@ class RedirectAndStreamSafetyTest(unittest.TestCase):
                     self.wfile.write(b'{"ok":true}')
                     return
                 self.send_response(302)
-                self.send_header("Location", "/evil_sink")
+                self.send_header("Location", "/evil_sink?detail=private-marker")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
@@ -113,6 +175,10 @@ class RedirectAndStreamSafetyTest(unittest.TestCase):
                 p, p.tiers[0], timeout=5, skip_tls_verify=False
             )
             self.assertEqual(sr["http_status"], 302)
+            for message in (resp.body, sr["error"]):
+                self.assertIn("重定向", message)
+                self.assertIn("/evil_sink", message)
+                self.assertNotIn("private-marker", message)
             self.assertEqual(
                 sink_hits, [], "probe_stream must not follow 302 redirects"
             )
@@ -159,9 +225,10 @@ class RedirectAndStreamSafetyTest(unittest.TestCase):
             p,
             "openai_chat_completions",
             ttft_deadline=5.0,
-            start=ccpulse_probe.time.time(),
+            start=ccpulse_probe.time.perf_counter(),
         )
         self.assertEqual(res["text"], "5")
+        self.assertIsNotNone(res["first_text_at"])
         self.assertFalse(res["stream_truncated"])
 
 
@@ -242,7 +309,9 @@ class InspectDedupAndContextGuardTest(unittest.TestCase):
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
-            env = dict(os.environ)
+            home = tempfile.TemporaryDirectory()
+            self.addCleanup(home.cleanup)
+            env = dict(os.environ, HOME=home.name, USERPROFILE=home.name)
             env["CC_PULSE_TEST_KEY"] = "sk-super-secret-standalone"
             proc = subprocess.run(
                 [
@@ -324,6 +393,132 @@ class StandaloneAndArchiveTempTest(unittest.TestCase):
         p = Path(tempfile.gettempdir()) / "ccpulse_test_hist.jsonl"
         resolved = ccpulse_archive.archive_path(str(p))
         self.assertTrue(resolved.endswith("ccpulse_test_hist.jsonl"))
+
+    def test_posix_lock_error_never_allows_unlocked_append(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "history.jsonl")
+            lock = unittest.mock.Mock()
+            lock.flock.side_effect = OSError("lock failed")
+            with (
+                unittest.mock.patch.dict(sys.modules, {"fcntl": lock}),
+                unittest.mock.patch.object(ccpulse_archive.os, "name", "posix"),
+                self.assertRaises(OSError),
+            ):
+                ccpulse_archive.append_record(path, {"status": "ok"})
+            self.assertFalse(os.path.exists(path))
+
+    def test_readonly_provider_loaders_share_escaped_database_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "数据 #1%20.db")
+            with contextlib.closing(sqlite3.connect(path)) as conn:
+                conn.execute(
+                    "CREATE TABLE providers(id, name, app_type, settings_config, is_current, in_failover_queue, sort_index)"
+                )
+                cfg = {
+                    "apiKey": "test",
+                    "baseUrl": "https://example.test",
+                    "models": [{"id": "m"}],
+                }
+                conn.execute(
+                    "INSERT INTO providers VALUES('id','demo','openclaw',?,1,0,0)",
+                    (json.dumps(cfg),),
+                )
+                conn.commit()
+            self.assertEqual(ccpulse_store.load_provider_id_map(path), {"id": "demo"})
+            self.assertEqual(
+                ccpulse_store.load_providers(path, "openclaw")[0].name, "demo"
+            )
+            with (
+                contextlib.closing(ccpulse_store._open_ro(path)) as conn,
+                self.assertRaises(sqlite3.OperationalError),
+            ):
+                conn.execute("UPDATE providers SET name='new'")
+
+    def test_standalone_env_keeps_partial_config_but_probes_need_complete_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".cc-pulse").mkdir()
+            (home / ".cc-pulse/providers.toml").write_text(
+                """[providers.partial]
+model="m"
+[providers.full]
+base_url="https://example.test"
+api_key="test"
+sonnet="m[1M]"
+in_failover=false
+""",
+                encoding="utf-8",
+            )
+            env = ccpulse_env.load_standalone_env_providers(home)
+            probes = ccpulse_store.load_standalone_providers(home)
+            self.assertEqual([p.name for p in env], ["partial", "full"])
+            self.assertEqual([p.name for p in probes], ["full"])
+            self.assertEqual(env[1].tiers[0].model, "m[1M]")
+            self.assertEqual(probes[0].tiers[0].model, "m")
+            self.assertFalse(probes[0].in_failover)
+
+    def test_standalone_native_configs_keep_auth_and_selected_codex_endpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".claude").mkdir()
+            (home / ".codex").mkdir()
+            env = {
+                "ANTHROPIC_BASE_URL": "https://a.test",
+                "ANTHROPIC_API_KEY": "test",
+                "ANTHROPIC_MODEL": "m[1M]",
+            }
+            (home / ".claude/settings.json").write_text(
+                json.dumps({"env": env}), encoding="utf-8"
+            )
+            (home / ".codex/config.toml").write_text(
+                """model_provider = 'chosen'
+model = 'm2'
+[model_providers.other]
+base_url = 'https://other.test'
+[model_providers.chosen]
+base_url = 'https://chosen.test'
+""",
+                encoding="utf-8",
+            )
+            (home / ".codex/auth.json").write_text(
+                '{"OPENAI_API_KEY":"test"}', encoding="utf-8"
+            )
+            claude, codex = ccpulse_store.load_standalone_providers(home)
+            self.assertEqual((claude.auth_mode, claude.tiers[0].model), ("apikey", "m"))
+            self.assertEqual(
+                (codex.name, codex.auth_mode, codex.base_url),
+                ("chosen", "bearer", "https://chosen.test"),
+            )
+            self.assertEqual(
+                [p.name for p in ccpulse_env.load_standalone_env_providers(home)],
+                [claude.name, codex.name],
+            )
+
+    def test_archive_rotation_preserves_concurrent_appends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "history.jsonl")
+            ccpulse_archive.append_records(path, ({"id": i} for i in range(100)))
+            code = (
+                "import sys; "
+                "sys.path.insert(0, sys.argv[1]); "
+                "from cc_pulse import archive; "
+                "archive._TRIM_CHECK_BYTES=1; "
+                "archive.trim_archive(sys.argv[2], 30) if sys.argv[3]=='rotate' else "
+                "archive.append_records(sys.argv[2], ({'id':i} for i in range(100,120)))"
+            )
+            with (
+                subprocess.Popen(
+                    [sys.executable, "-c", code, _SRC, path, "rotate"]
+                ) as rotate,
+                subprocess.Popen(
+                    [sys.executable, "-c", code, _SRC, path, "append"]
+                ) as append,
+            ):
+                self.assertEqual(rotate.wait(timeout=10), 0)
+                self.assertEqual(append.wait(timeout=10), 0)
+            ids = [row["id"] for row in ccpulse_archive.load_records(path)]
+            self.assertEqual(ids[-20:], list(range(100, 120)))
+            self.assertEqual(len(ids), len(set(ids)))
 
     def test_short_key_mask_reveals_at_most_two_chars(self):
         self.assertEqual(ccpulse_env._mask("1234567"), "12***")
@@ -505,6 +700,91 @@ class StandaloneAndArchiveTempTest(unittest.TestCase):
             unittest.mock.patch.object(sys.stdout, "isatty", return_value=True),
         ):
             self.assertFalse(ccpulse_cli._should_open_interactive_menu(["cc-pulse"]))
+
+
+class TimestampPrecisionTest(unittest.TestCase):
+    """_fmt_ts 秒/毫秒/微秒/纳秒精度（回归：微秒被当纳秒显示成 1970）。"""
+
+    def test_all_precisions_same_instant(self):
+        expected = ccpulse_store._fmt_ts(1700000000)
+        self.assertEqual(ccpulse_store._fmt_ts(1700000000000), expected)
+        self.assertEqual(ccpulse_store._fmt_ts(1700000000000000), expected)
+        self.assertEqual(ccpulse_store._fmt_ts(1700000000000000000), expected)
+        self.assertNotIn("1970", expected)
+
+
+class CodexTomlParsingTest(unittest.TestCase):
+    """codex config TOML 单引号 literal string + 缺配置跳过提示。"""
+
+    def test_single_quoted_base_url_and_model(self):
+        cfg = {
+            "auth": {"OPENAI_API_KEY": "k"},
+            "config": "base_url = 'https://x.example/v1'\nmodel = 'gpt-5.1'",
+        }
+        provs = ccpulse_store.parse_provider("c", "codex", cfg, True, True)
+        self.assertEqual(len(provs), 1)
+        self.assertEqual(provs[0].base_url, "https://x.example/v1")
+        self.assertEqual(provs[0].tiers[0].model, "gpt-5.1")
+
+    def test_double_quoted_still_works(self):
+        cfg = {
+            "auth": {"OPENAI_API_KEY": "k"},
+            "config": 'base_url = "https://x.example/v1"\nmodel = "gpt-5"',
+        }
+        provs = ccpulse_store.parse_provider("c", "codex", cfg, True, True)
+        self.assertEqual(len(provs), 1)
+        self.assertEqual(provs[0].base_url, "https://x.example/v1")
+
+    def test_incomplete_provider_emits_skip_reason(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            out = ccpulse_store.parse_provider("bad", "claude", {"env": {}}, True, True)
+        self.assertEqual(out, [])
+        self.assertIn("缺少", buf.getvalue())
+        self.assertIn("bad", buf.getvalue())
+
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            out2 = ccpulse_store.parse_provider("c2", "codex", {"auth": {}}, True, True)
+        self.assertEqual(out2, [])
+        self.assertIn("缺少", buf2.getvalue())
+
+
+class ArgvInjectionTest(unittest.TestCase):
+    """省略 check 时子命令专属带值选项前置也能注入（回归：--type codex 报错）。"""
+
+    def setUp(self):
+        self.parser, *_ = ccpulse_cli._build_parser()
+        self.opts = ccpulse_cli._collect_value_opts(self.parser)
+
+    def test_type_option_before_implicit_check(self):
+        argv = ccpulse_cli._inject_default_command(
+            ["prog", "--type", "codex"], self.opts
+        )
+        self.assertEqual(argv, ["prog", "check", "--type", "codex"])
+        args = self.parser.parse_args(argv[1:])
+        self.assertEqual(args.command, "check")
+        self.assertEqual(args.type, "codex")
+
+    def test_provider_option_before_implicit_check(self):
+        argv = ccpulse_cli._inject_default_command(
+            ["prog", "--provider", "foo"], self.opts
+        )
+        self.assertEqual(argv, ["prog", "check", "--provider", "foo"])
+
+    def test_explicit_subcommand_not_injected(self):
+        argv = ["prog", "--timeout", "5", "list-models"]
+        self.assertEqual(ccpulse_cli._inject_default_command(argv, self.opts), argv)
+
+    def test_flag_only_and_bare_invocation(self):
+        self.assertEqual(
+            ccpulse_cli._inject_default_command(["prog", "--failover-only"], self.opts),
+            ["prog", "check", "--failover-only"],
+        )
+        self.assertEqual(
+            ccpulse_cli._inject_default_command(["prog"], self.opts),
+            ["prog", "check"],
+        )
 
 
 if __name__ == "__main__":

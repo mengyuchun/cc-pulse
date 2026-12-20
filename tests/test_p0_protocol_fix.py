@@ -1,8 +1,10 @@
 """P0 协议与流式回归测试。"""
 
+import json
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
@@ -94,7 +96,8 @@ class HealthCheckWrongAnswerDetail(unittest.TestCase):
         lines = []
         try:
             mod.probe = lambda *args, **kwargs: result
-            rc = mod.run_health_check(args, [provider], lines.append)
+            with patch.object(mod, "_archive_check_results"):
+                rc = mod.run_health_check(args, [provider], lines.append)
         finally:
             mod.probe = original_probe
         output = "\n".join(lines)
@@ -165,12 +168,150 @@ class HealthCheckProbeBinding(unittest.TestCase):
         lines = []
         try:
             mod.probe = fake_probe
-            rc = mod.run_health_check(args, providers, lines.append)
+            with patch.object(mod, "_archive_check_results"):
+                rc = mod.run_health_check(args, providers, lines.append)
         finally:
             mod.probe = original_probe
         self.assertEqual(rc, 0)
         self.assertEqual(calls, ["Provider-A", "Provider-B"])
         self.assertIn("可用详情", "\n".join(lines))
+
+
+class ExtractAnswerProtocolFallback(unittest.TestCase):
+    """extract_answer 与 build_probe_request 必须走同一协议解析（回归：UNKNOWN 误判）。"""
+
+    def test_unknown_protocol_openrouter_extracts_openai_answer(self):
+        provider = mod.Provider(
+            name="t",
+            app_type="claude",
+            base_url="https://example.test/v1/chat/completions",
+            api_key="k",
+            auth_mode="bearer",
+            tiers=[mod.ModelTier("default", "m", "m")],
+            is_openrouter=True,
+            protocol=mod.Protocol.UNKNOWN,
+        )
+        body = json.dumps({"choices": [{"message": {"content": "5"}}]})
+        self.assertEqual(mod.extract_answer(provider, body), "5")
+
+    def test_unknown_protocol_codex_extracts_responses_answer(self):
+        provider = mod.Provider(
+            name="t",
+            app_type="codex",
+            base_url="https://example.test/v1",
+            api_key="k",
+            auth_mode="bearer",
+            tiers=[mod.ModelTier("default", "m", "m")],
+            protocol=mod.Protocol.UNKNOWN,
+        )
+        self.assertEqual(mod.extract_answer(provider, '{"output_text": "5"}'), "5")
+        reason = mod._response_failure_reason(provider, '{"status": "failed"}', "")
+        self.assertIn("failed", reason)
+
+
+class BuildProtoUrlDedup(unittest.TestCase):
+    """base_url 已含 /v1/messages 时不得重复拼接（回归：/v1/messages/v1/messages）。"""
+
+    def _provider(self, base_url):
+        return mod.Provider(
+            name="t",
+            app_type="claude",
+            base_url=base_url,
+            api_key="k",
+            auth_mode="authtoken",
+            tiers=[mod.ModelTier("default", "m", "m")],
+            protocol=mod.Protocol.ANTHROPIC_MESSAGES,
+        )
+
+    def test_base_with_messages_suffix_not_duplicated(self):
+        p = self._provider("https://example.test/v1/messages")
+        self.assertEqual(
+            mod._build_proto_url(p, mod.Protocol.ANTHROPIC_MESSAGES),
+            "https://example.test/v1/messages",
+        )
+
+    def test_plain_base_appends_messages_once(self):
+        p = self._provider("https://example.test")
+        self.assertEqual(
+            mod._build_proto_url(p, mod.Protocol.ANTHROPIC_MESSAGES),
+            "https://example.test/v1/messages",
+        )
+        self.assertEqual(
+            mod._build_proto_url(p, mod.Protocol.UNKNOWN),
+            "https://example.test/v1/messages",
+        )
+
+
+class RedirectClassificationTest(unittest.TestCase):
+    """3xx 归 protocol_incompatible（回归：重定向被归 UNKNOWN 无提示）。"""
+
+    def test_redirect_status_is_protocol_incompatible(self):
+        for status in (301, 302, 307, 308):
+            cat, _ = mod.classify_error("{}", status)
+            self.assertEqual(cat, mod.ErrorCategory.PROTOCOL_INCOMPATIBLE)
+
+    def test_redirect_body_includes_location_hint(self):
+        body = "HTTP 301 重定向（已拒绝跟随以保护凭据）→ https://x/v1/messages"
+        cat, display = mod.classify_error(body, 301)
+        self.assertEqual(cat, mod.ErrorCategory.PROTOCOL_INCOMPATIBLE)
+        self.assertIn("/v1/messages", display)
+
+
+class RetryAfterPrecisionTest(unittest.TestCase):
+    """retry-after 仅认显式重置语义（回归：任意时间被当预计恢复）。"""
+
+    def test_plain_timestamp_without_reset_word_is_none(self):
+        self.assertIsNone(
+            mod._parse_retry_after("request at 2026-08-07 23:10:15 failed")
+        )
+        self.assertIsNone(mod._parse_retry_after("log 23:10:15"))
+
+    def test_reset_word_before_and_after_timestamp(self):
+        self.assertIsNotNone(mod._parse_retry_after("reset at 23:10:15"))
+        self.assertIsNotNone(
+            mod._parse_retry_after("限额将在 2026-08-07 23:10:15 重置")
+        )
+        self.assertIsNotNone(mod._parse_retry_after("将在 23:10:15 恢复"))
+
+    def test_retry_after_seconds_still_works(self):
+        r = mod._parse_retry_after("retry-after: 120")
+        self.assertIsNotNone(r)
+        self.assertIn("分钟", r)
+
+
+class ClaudeCmdDetectionTest(unittest.TestCase):
+    """Windows 优先 claude.cmd（回归：无 shell 找不到 claude.cmd 永远回退默认版本）。"""
+
+    def test_win32_tries_cmd_first(self):
+        import unittest.mock as mock
+
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd[0])
+            if cmd[0] == "claude.cmd":
+                return type(
+                    "R", (), {"returncode": 0, "stdout": "2.3.1 (Claude Code)"}
+                )()
+            raise OSError("not found")
+
+        with (
+            mock.patch.object(mod.subprocess, "run", fake_run),
+            mock.patch.object(mod.sys, "platform", "win32"),
+        ):
+            self.assertEqual(mod._detect_claude_cli_version(), "2.3.1")
+        self.assertEqual(calls[0], "claude.cmd")
+
+    def test_all_candidates_fail_falls_back(self):
+        import unittest.mock as mock
+
+        with (
+            mock.patch.object(mod.subprocess, "run", side_effect=OSError("nope")),
+            mock.patch.object(mod.sys, "platform", "linux"),
+        ):
+            self.assertEqual(
+                mod._detect_claude_cli_version(), mod._DEFAULT_CLAUDE_CLI_VERSION
+            )
 
 
 if __name__ == "__main__":

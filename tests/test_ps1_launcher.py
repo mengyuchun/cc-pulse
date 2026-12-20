@@ -43,7 +43,8 @@ def test(name, cond, detail=""):
 
 
 # 准备临时目录与假库
-tmp = tempfile.mkdtemp(prefix="ccpulse_ps1_")
+_temp_home = tempfile.TemporaryDirectory(prefix="ccpulse_ps1_")
+tmp = _temp_home.name
 db_path = os.path.join(tmp, "fake.db")
 
 
@@ -74,7 +75,7 @@ def write_fake_db():
 
 def run_pwsh(stdin_text, timeout=30):
     """运行 pwsh -File PS1，stdin 提供模拟输入，捕获 stdout/stderr/exitcode。"""
-    env = os.environ.copy()
+    env = dict(os.environ, HOME=tmp, USERPROFILE=tmp)
     env["CC_PULSE_DB"] = db_path
     env["CC_PULSE_PYTHON"] = PY
     env["CC_PULSE_TIMEOUT"] = "2"  # 测试时快速失败
@@ -426,6 +427,8 @@ test(
     f"tail={combined[-800:]}",
 )
 
+
+_temp_home.cleanup()
 
 # 汇总
 print("\n" + "=" * 60)

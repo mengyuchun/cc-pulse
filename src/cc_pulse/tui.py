@@ -134,9 +134,9 @@ def select(
             prev_lines = len(lines)
 
             key = _getch()
-            if key in ("up", "\x1bA"):
+            if key in ("up", "\x1b[A"):
                 cursor = (cursor - 1) % n
-            elif key in ("down", "\x1bB"):
+            elif key in ("down", "\x1b[B"):
                 cursor = (cursor + 1) % n
             elif key == " " and multi:
                 checked[cursor] = not checked[cursor]

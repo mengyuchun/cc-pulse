@@ -200,6 +200,39 @@ class CacheReplayVerdictTest(unittest.TestCase):
 # ── verdict 汇总 ────────────────────────────────────────────────────
 
 
+class CacheReplayResponsesSkipTest(unittest.TestCase):
+    """Responses 协议温度不可控，cache-replay 必须跳过（回归：误报缓存/钳温）。"""
+
+    def test_responses_protocol_skips_without_request(self):
+        p = mod.Provider(
+            name="T",
+            app_type="codex",
+            base_url="http://127.0.0.1:9/v1",
+            api_key="sk-test",
+            auth_mode="bearer",
+            tiers=[mod.ModelTier("default", "gpt-5.1", "gpt-5.1")],
+            protocol=mod.Protocol.OPENAI_RESPONSES,
+        )
+        called = []
+        orig = mod.probe_tier
+
+        def fake(*a, **kw):
+            called.append(1)
+            return {"status": -1}
+
+        mod.probe_tier = fake
+        try:
+            r = mod._probe_cache_replay(
+                p, p.tiers[0], timeout=5, skip_tls=False, max_tokens=16, user_agent=None
+            )
+        finally:
+            mod.probe_tier = orig
+        self.assertEqual(called, [], "Responses 跳过时不应发起任何请求")
+        self.assertFalse(r["suspicious"])
+        self.assertIsNone(r["identical"])
+        self.assertIn("不适用", r["note"])
+
+
 class AuthenticityVerdictWithCacheTest(unittest.TestCase):
     def test_cache_suspicious_yields_suspicious(self):
         auth = {

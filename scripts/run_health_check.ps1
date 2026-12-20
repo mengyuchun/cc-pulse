@@ -699,10 +699,10 @@ function Menu-HealthCheckCustom {
     $selectedProviderArg = ""
     if ($scope -eq "4") {
         Write-Host ""
-        Write-Host "正在拉取供应商列表…" -ForegroundColor DarkGray
+        Write-Host "正在读取供应商配置…" -ForegroundColor DarkGray
         $names = @()
         try {
-            $rawJson = & $Python -u $MainScript list-models --type $type --db $DB --workers 6 --timeout 20 --json 2>$null
+            $rawJson = & $Python -u $MainScript list-models --type $type --db $DB --configured-only --json 2>$null
             $parsed = ($rawJson -join "`n") | ConvertFrom-Json
             $names = @($parsed.providers | ForEach-Object { $_.name })
         } catch {
@@ -811,6 +811,17 @@ function Menu-ListModels {
 }
 
 # ── [4] 深度诊断 inspect（精简：type → provider → model） ─────
+function Get-InspectProviderModels {
+    param([string]$Type, [string]$Provider, $Configured)
+    try {
+        $rawJson = & $Python -u $MainScript list-models --type $Type --db $DB --exact-provider $Provider --timeout 20 --json 2>$null
+        $catalog = ($rawJson -join "`n") | ConvertFrom-Json
+        $row = $catalog.providers | Where-Object { $_.name -eq $Provider } | Select-Object -First 1
+        if ($row) { return $row }
+    } catch {}
+    return $Configured
+}
+
 function Menu-Inspect {
     if (-not (Show-Banner "深度诊断 (inspect)")) {
         Read-HostSafe "按回车返回主菜单" | Out-Null; return 1
@@ -819,10 +830,10 @@ function Menu-Inspect {
     Write-Host ""
     $parsed = $null  # 防跨递归重入读到上一轮的旧 JSON（PS 变量逐层上溯）
     Write-Host "[1/2] 选择供应商" -ForegroundColor Yellow
-    Write-Host "正在拉取供应商列表…" -ForegroundColor DarkGray
+    Write-Host "正在读取供应商配置…" -ForegroundColor DarkGray
     $names = @()
     try {
-        $rawJson = & $Python -u $MainScript list-models --type $type --db $DB --workers 6 --timeout 20 --json 2>$null
+        $rawJson = & $Python -u $MainScript list-models --type $type --db $DB --configured-only --json 2>$null
         $parsed = ($rawJson -join "`n") | ConvertFrom-Json
         $names = @($parsed.providers | ForEach-Object { $_.name })
     } catch {
@@ -934,11 +945,14 @@ function Menu-Inspect {
     if ($modeIdx -lt 0) { return 1 }
     $batchMode = ($modeIdx -eq 1)
     $customMode = ($modeIdx -eq 2)
+    if (-not $batchMode) {
+        $configured = $parsed.providers | Where-Object { $_.name -eq $provider } | Select-Object -First 1
+        $curProv = Get-InspectProviderModels -Type $type -Provider $provider -Configured $configured
+    }
 
     if ($customMode) {
         Write-Host ""
         Write-Host "可用模型列表:" -ForegroundColor Yellow
-        $curProv = if ($parsed) { $parsed.providers | Where-Object { $_.name -eq $provider } | Select-Object -First 1 } else { $null }
         $modelChoices = [System.Collections.Generic.List[object]]::new()
         $seen = @{}
         if ($curProv) {
@@ -1073,7 +1087,6 @@ function Menu-Inspect {
     }
 
     Write-Host "[2/2] 选择模型（配置档位优先，其余来自 /v1/models）" -ForegroundColor Yellow
-    $curProv = if ($parsed) { $parsed.providers | Where-Object { $_.name -eq $provider } | Select-Object -First 1 } else { $null }
     $modelChoices = [System.Collections.Generic.List[object]]::new()
     $seen = @{}
     if ($curProv) {

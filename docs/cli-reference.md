@@ -63,7 +63,7 @@ sonnet = "claude-sonnet-4-5"
 - `--retry N`：网络错误重试次数（默认 `0`）
 - `--probe-max-tokens N` / `--probe-enable-thinking`：探测预算与思考模式控制
 - `--alert-threshold F`：可用率告警阈值（0–1，如 `0.8` 表示低于 80% 告警并触发非零退出码 `1`，供 cron / CI 使用）
-- `--with-history` / `--history-since WIN`：附加本地 `cc-switch` 近 24h 日志摘要（仅 DB 存在时）
+- `--with-history` / `--history-since WIN`：附加本地 `cc-switch` 近 24h 日志摘要（仅 DB 存在时）。同一次 `check` 的供应商共享一份日志统计快照。
 - `--archive PATH`：指定探活历史归档路径（默认 `~/.cc-pulse/probe_history.jsonl`）
 - `--json`：stdout 输出结构化 JSON，人类进度输出到 stderr
 
@@ -78,10 +78,12 @@ sonnet = "claude-sonnet-4-5"
 - `--compare "ProvA/m1,ProvB/m2"`：多目标横向对比
 - `--quiet`：批量模式下输出纯 NDJSON（每模型一行，与 `--human` 互斥）
 - `--probe-delay SEC` / `--max-retries N`：批量限速间隔与 429 重试
+- `--ttft-timeout SEC`：首个有效 SSE 事件的等待预算。JSON 的 `ttft_seconds` 保留首事件口径，`first_text_seconds` 记录首个非空文本增量的时间。
 
 ### `list-models` / `trend` / `env-check` 选项
 - `list-models`：`--probe`、`--source {configured,listed,both}`、`--json` 及独立端点参数
-- `trend`：`--since {24h,7d,30m}`、`--provider`、`--model`、`--include-test`、`--archive`、`--json`
+- `list-models --configured-only`：仅列供应商与本地配置档位，无网络请求；可用 `--exact-provider NAME` 限定单个供应商名。
+- `trend`：`--since {24h,7d,30m}`、`--provider`、`--model`、`--include-test`（包含标记为 `is_test=true` 的记录，不按供应商名过滤；旧归档中未标记的测试记录也会计入统计）、`--archive`、`--json`
 - `env-check`：`--no-db`、`--json`
 
 ---
@@ -111,5 +113,5 @@ sonnet = "claude-sonnet-4-5"
   python scripts/ccswitch_logs.py stats --since 7d
   python scripts/ccswitch_logs.py routing --since 7d --limit 20
   ```
-- **Windows 桌面交互菜单**：`scripts/run_health_check.ps1`（需 PowerShell 7+，面向个人桌面 `cc-switch.db` 一键体检，功能已冻结同步）。
-- **本地归档轮转**：`trim_archive` 在 `~/.cc-pulse/probe_history.jsonl` 超过 5MB 且超过 10000 条记录时自动保留最新记录；`trend_direction` 使用 `↑` / `↓` / `→` 标注趋势方向。
+- **Windows 桌面交互菜单**：`scripts/run_health_check.ps1`（需 PowerShell 7+）。供应商菜单从本地配置生成，需要服务端目录时只请求选定的供应商。
+- **本地归档轮转**：`check` 和 `inspect`（含批量、对比）归档已完成的结果。`trim_archive` 在归档达到 5MB 且超过 10000 条有效记录时保留最新记录。追加和轮转由本机进程锁协调，`trend` 流式读取 JSONL 并计算精确分位数。字段 `trend_direction` 在人类可读视图中以 `↑`、`↓` 或 `→` 表示。
